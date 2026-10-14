@@ -117,9 +117,12 @@ void StripAlwaysOnTopItems(HWND hwnd, HMENU menu)
         }
     }
 
+    // Our first item is Always on Top, or Hide Window where we leave Always on
+    // Top out (see IsTaskManagerWindow).
     if (GetPropW(hwnd, kOwnsLeadingSeparatorProp) != nullptr) {
         for (int i = 0, count = GetMenuItemCount(menu); i < count; ++i) {
-            if (GetMenuItemID(menu, i) == kAlwaysOnTopCommandId) {
+            const UINT id = GetMenuItemID(menu, i);
+            if (id == kAlwaysOnTopCommandId || id == kHideWindowCommandId) {
                 if (i > 0) {
                     const UINT prevState = GetMenuState(menu, i - 1, MF_BYPOSITION);
                     if (prevState != static_cast<UINT>(-1) && (prevState & MF_SEPARATOR) != 0) {
@@ -180,25 +183,28 @@ void EnsureAlwaysOnTopMenu(HWND hwnd)
         SetPropW(hwnd, kOwnsLeadingSeparatorProp, reinterpret_cast<HANDLE>(1));
     }
 
+    if (!IsTaskManagerWindow(hwnd)) {
+        InsertMenuW(
+            menu,
+            insertPos,
+            MF_BYPOSITION | MF_STRING,
+            kAlwaysOnTopCommandId,
+            L"&Always on Top");
+        ++insertPos;
+    }
     InsertMenuW(
         menu,
         insertPos,
-        MF_BYPOSITION | MF_STRING,
-        kAlwaysOnTopCommandId,
-        L"&Always on Top");
-    InsertMenuW(
-        menu,
-        insertPos + 1,
         MF_BYPOSITION | MF_STRING,
         kHideWindowCommandId,
         L"Hide &Window");
     InsertMenuW(
         menu,
-        insertPos + 2,
+        insertPos + 1,
         MF_BYPOSITION | MF_STRING,
         kHideInTrayCommandId,
         L"Hide in &Tray");
-    InsertMenuW(menu, insertPos + 3, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
+    InsertMenuW(menu, insertPos + 2, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
 
     UpdateMenuCheckState(hwnd, menu);
 }

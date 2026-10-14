@@ -14,6 +14,16 @@
     return text;
 }
 
+// Task Manager has its own persisted "Always on top" setting that it can't be
+// told about, so toggling its topmost state ourselves would just leave the
+// two out of sync. We leave its pinning to that setting instead.
+[[nodiscard]] inline bool IsTaskManagerWindow(HWND hwnd)
+{
+    wchar_t className[32] = {};
+    return GetClassNameW(hwnd, className, static_cast<int>(std::size(className))) != 0 &&
+        wcscmp(className, L"TaskManagerWindow") == 0;
+}
+
 // Custom system-menu command ids. Must stay below 0xF000 (that range is reserved
 // for Windows' own SC_* system commands) and keep their low 4 bits zero, since
 // WM_SYSCOMMAND handling masks wParam with 0xFFF0 before comparing.

@@ -26,6 +26,7 @@ constexpr UINT kQuitMenuId = 1001;
 constexpr UINT kManageMenuId = 1002;
 constexpr UINT kCheckUpdatesMenuId = 1003;
 constexpr UINT kRestoreHiddenMenuId = 1005;
+constexpr UINT kRestartElevatedMenuId = 1006;
 constexpr UINT kMainTrayIconId = 1;
 // Per-hidden-window tray icons get ids from here up, so they never collide
 // with the main icon.
@@ -43,6 +44,7 @@ constexpr int kMenuItemHeight = 22;
 constexpr wchar_t kAboutMenuText[] = L"&About AlwaysOnTop...";
 constexpr wchar_t kManageMenuText[] = L"&Manage Windows...";
 constexpr wchar_t kCheckUpdatesMenuText[] = L"Check for &Updates";
+constexpr wchar_t kRestartElevatedMenuText[] = L"Restart as &Administrator";
 constexpr wchar_t kQuitMenuText[] = L"&Quit";
 constexpr UINT_PTR kUpdateCheckTimerId = 1;
 constexpr UINT kUpdateCheckIntervalMs = 24 * 60 * 60 * 1000;
@@ -63,6 +65,7 @@ HICON g_appIcon = nullptr;
 HICON g_quitIcon = nullptr;
 HICON g_manageIcon = nullptr;
 HICON g_updateIcon = nullptr;
+HICON g_shieldIcon = nullptr;
 HMODULE g_hookModule = nullptr;
 StartHooksFn g_startHooks = nullptr;
 StopHooksFn g_stopHooks = nullptr;
@@ -399,6 +402,32 @@ void DrawMenuIconAndText(const DRAWITEMSTRUCT& item, HICON icon, const wchar_t* 
     SelectObject(item.hDC, oldFont);
 }
 
+[[nodiscard]] bool IsProcessElevated()
+{
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        return false;
+    }
+
+    TOKEN_ELEVATION elevation = {};
+    DWORD size = 0;
+    const bool elevated =
+        GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size) &&
+        elevation.TokenIsElevated != 0;
+    CloseHandle(token);
+    return elevated;
+}
+
+[[nodiscard]] HICON LoadShieldIcon()
+{
+    SHSTOCKICONINFO info = {};
+    info.cbSize = sizeof(info);
+    if (FAILED(SHGetStockIconInfo(SIID_SHIELD, SHGSI_ICON | SHGSI_SMALLICON, &info))) {
+        return nullptr;
+    }
+    return info.hIcon;
+}
+
 void ShowStartupError()
 {
     MessageBoxW(
@@ -485,9 +514,11 @@ INT_PTR CALLBACK AboutDialogProc(HWND dialog, UINT message, WPARAM wParam, LPARA
         wcscmp(className, L"WorkerW") == 0;
 }
 
+// Task Manager's topmost state belongs to its own setting (see
+// IsTaskManagerWindow), so it's never listed as pinned or unpinned from here.
 [[nodiscard]] bool IsPinned(HWND hwnd)
 {
-    return (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+    return (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0 && !IsTaskManagerWindow(hwnd);
 }
 
 [[nodiscard]] bool IsHidden(HWND hwnd)
@@ -1036,6 +1067,44 @@ void ApplyStagedUpdate(
     DestroyWindow(g_hostWindow);
 }
 
+// Relaunches through UAC so the hooks can reach elevated windows (Task
+// Manager, admin consoles, ...), which a non-elevated process's hooks never
+// get loaded into. Hands off the same way a self-update does: hidden windows
+// stay hidden and the new instance picks them back up.
+void RestartElevated()
+{
+    const std::wstring directory = GetExecutableDirectory();
+    if (directory.empty()) {
+        return;
+    }
+
+    const std::wstring exePath = directory + L"\\AlwaysOnTop.exe";
+    SHELLEXECUTEINFOW executeInfo = {};
+    executeInfo.cbSize = sizeof(executeInfo);
+    executeInfo.fMask = SEE_MASK_NOASYNC;
+    executeInfo.hwnd = g_hostWindow;
+    executeInfo.lpVerb = L"runas";
+    executeInfo.lpFile = exePath.c_str();
+    executeInfo.lpDirectory = directory.c_str();
+    executeInfo.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&executeInfo)) {
+        // ERROR_CANCELLED just means the user declined the UAC prompt.
+        if (GetLastError() != ERROR_CANCELLED) {
+            MessageBoxW(
+                g_hostWindow,
+                L"Couldn't restart AlwaysOnTop as administrator.",
+                L"AlwaysOnTop",
+                MB_ICONWARNING | MB_OK);
+        }
+        return;
+    }
+
+    // The new instance waits on the single-instance mutex before hooking, so
+    // there's no window where both processes have hooks installed.
+    UnloadHookModuleForUpdate();
+    DestroyWindow(g_hostWindow);
+}
+
 void HandleUpdateResult(const UpdateResult& result)
 {
     if (result.hasError) {
@@ -1182,6 +1251,9 @@ LRESULT CALLBACK HostWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         case kCheckUpdatesMenuId:
             CheckForUpdatesAsync(hwnd, true);
             return 0;
+        case kRestartElevatedMenuId:
+            RestartElevated();
+            return 0;
         case kQuitMenuId:
             DestroyWindow(hwnd);
             return 0;
@@ -1226,6 +1298,9 @@ LRESULT CALLBACK HostWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
             case kCheckUpdatesMenuId:
                 DrawMenuIconAndText(*drawItem, g_updateIcon, kCheckUpdatesMenuText);
                 return TRUE;
+            case kRestartElevatedMenuId:
+                DrawMenuIconAndText(*drawItem, g_shieldIcon, kRestartElevatedMenuText);
+                return TRUE;
             case kAboutMenuId:
                 DrawMenuIconAndText(*drawItem, g_appIcon, kAboutMenuText);
                 return TRUE;
@@ -1263,6 +1338,10 @@ LRESULT CALLBACK HostWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         if (g_updateIcon != nullptr) {
             DestroyIcon(g_updateIcon);
             g_updateIcon = nullptr;
+        }
+        if (g_shieldIcon != nullptr) {
+            DestroyIcon(g_shieldIcon);
+            g_shieldIcon = nullptr;
         }
         if (g_darkDialogBrush != nullptr) {
             DeleteObject(g_darkDialogBrush);
@@ -1317,6 +1396,10 @@ LRESULT CALLBACK HostWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
     g_quitIcon = CreateQuitIcon(kMenuIconSize);
     g_manageIcon = CreateManageIcon(kMenuIconSize);
     g_updateIcon = CreateUpdateIcon(kMenuIconSize);
+    const bool elevated = IsProcessElevated();
+    if (!elevated) {
+        g_shieldIcon = LoadShieldIcon();
+    }
 
     g_trayMenu = CreatePopupMenu();
     if (g_trayMenu == nullptr) {
@@ -1325,6 +1408,10 @@ LRESULT CALLBACK HostWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
 
     AppendMenuW(g_trayMenu, MF_OWNERDRAW, kManageMenuId, nullptr);
     AppendMenuW(g_trayMenu, MF_SEPARATOR, 0, nullptr);
+    // Pointless once elevated, and there's no going back down from here.
+    if (!elevated) {
+        AppendMenuW(g_trayMenu, MF_OWNERDRAW, kRestartElevatedMenuId, nullptr);
+    }
     AppendMenuW(g_trayMenu, MF_OWNERDRAW, kCheckUpdatesMenuId, nullptr);
     AppendMenuW(g_trayMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(g_trayMenu, MF_OWNERDRAW, kAboutMenuId, nullptr);
@@ -1338,7 +1425,10 @@ LRESULT CALLBACK HostWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
     g_trayIcon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     g_trayIcon.uCallbackMessage = kTrayCallbackMessage;
     g_trayIcon.hIcon = g_appIcon;
-    wcscpy_s(g_trayIcon.szTip, L"AlwaysOnTop - right-click title bars to pin or hide windows");
+    wcscpy_s(
+        g_trayIcon.szTip,
+        elevated ? L"AlwaysOnTop (Administrator) - right-click title bars to pin or hide windows"
+                 : L"AlwaysOnTop - right-click title bars to pin or hide windows");
 
     return Shell_NotifyIconW(NIM_ADD, &g_trayIcon) != FALSE;
 }

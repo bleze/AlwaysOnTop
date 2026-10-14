@@ -50,7 +50,8 @@ Release.
 
 ## Limitations
 
-- Elevated windows (Run as administrator) require AlwaysOnTop to run elevated as well.
+- Elevated windows (Run as administrator) require AlwaysOnTop to run elevated as well. Use **Restart as Administrator** in the tray menu to relaunch it elevated; hidden windows carry over.
+- Task Manager has its own **Settings → Window management → Always on top** option, which can't be kept in sync from outside, so AlwaysOnTop doesn't offer **Always on Top** for Task Manager (Hide Window and Hide in Tray still work). Use that setting instead.
 - Some modern apps (UWP, custom chrome) may not expose a standard system menu.
 - Global hooks load a DLL into other processes; some security software may flag this behavior.
 - Pinned/hidden state isn't persisted anywhere; it lives only as long as the target window itself does. If you quit AlwaysOnTop.exe while a window is hidden, relaunch the app and use Manage Windows to restore it.
