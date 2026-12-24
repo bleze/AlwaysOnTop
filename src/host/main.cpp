@@ -51,6 +51,11 @@ constexpr wchar_t kRestoreGlyph = 0xE923;
 // Posted to the About dialog so it reapplies its title font after the dialog
 // manager has finished its own DPI rescaling.
 constexpr UINT kUpdateTitleFontMessage = WM_APP + 2;
+// Posted to the host window on the first start after a self-update. wParam is
+// nonzero if the user asked for the update.
+constexpr UINT kUpdatedMessage = WM_APP + 3;
+// Passed to the new version when the user asked for the update.
+constexpr wchar_t kUpdatedManuallyArgument[] = L"--updated-manually";
 constexpr wchar_t kAboutMenuText[] = L"&About AlwaysOnTop...";
 constexpr wchar_t kManageMenuText[] = L"&Manage Windows...";
 constexpr wchar_t kCheckUpdatesMenuText[] = L"Check for &Updates";
@@ -668,7 +673,8 @@ void ShowBalloonNotification(const std::wstring& title, const std::wstring& text
 void ApplyStagedUpdate(
     const std::wstring& stagedExePath,
     const std::wstring& stagedDllPath,
-    const std::wstring& newDllPath)
+    const std::wstring& newDllPath,
+    bool manual)
 {
     const std::wstring directory = GetExecutableDirectory();
     if (directory.empty()) {
@@ -711,6 +717,10 @@ void ApplyStagedUpdate(
     }
 
     std::wstring commandLine = L"\"" + exePath + L"\"";
+    if (manual) {
+        commandLine += L" ";
+        commandLine += kUpdatedManuallyArgument;
+    }
     STARTUPINFOW startupInfo = {};
     startupInfo.cb = sizeof(startupInfo);
     PROCESS_INFORMATION processInfo = {};
@@ -791,10 +801,38 @@ void HandleUpdateResult(const UpdateResult& result)
         const std::wstring newDllPath = directory + L"\\" + kHookDllPrefix + L"-" +
             StripVersionTagPrefix(result.version) + L".dll";
 
-        ShowBalloonNotification(
-            L"AlwaysOnTop is updating",
-            L"Installing version " + result.version + L" - the app will restart automatically.");
-        ApplyStagedUpdate(result.stagedExePath, result.stagedDllPath, newDllPath);
+        // The new version reports the update once it's running. A notification
+        // from here would vanish along with our tray icon.
+        ApplyStagedUpdate(result.stagedExePath, result.stagedDllPath, newDllPath, result.manual);
+    }
+}
+
+// A self-update leaves the previous exe behind, as it can't be deleted while
+// it's still running. Cleans it up, and returns true if there was one, meaning
+// that this is the first start after an update.
+[[nodiscard]] bool RemovePreviousVersion()
+{
+    const std::wstring oldPath = GetExecutableDirectory() + L"\\AlwaysOnTop.exe.old";
+    constexpr int kAttempts = 15;
+    constexpr DWORD kRetryDelayMs = 200;
+    for (int attempt = 0; attempt < kAttempts; ++attempt) {
+        if (DeleteFileW(oldPath.c_str())) {
+            return true;
+        }
+        if (GetLastError() == ERROR_FILE_NOT_FOUND) {
+            return false;
+        }
+        Sleep(kRetryDelayMs); // The previous version is still shutting down.
+    }
+    return false;
+}
+
+void ReportUpdated(bool manual)
+{
+    if (manual) {
+        ShowMessage(L"AlwaysOnTop was updated to version " AOT_VERSION_STRING_W L".", MB_ICONINFORMATION);
+    } else {
+        ShowBalloonNotification(L"AlwaysOnTop was updated", L"You now have version " AOT_VERSION_STRING_W L".");
     }
 }
 
@@ -931,6 +969,10 @@ LRESULT CALLBACK HostWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         return 0;
     }
 
+    case kUpdatedMessage:
+        ReportUpdated(wParam != 0);
+        return 0;
+
     case WM_TIMER:
         if (wParam == kUpdateCheckTimerId) {
             CheckForUpdatesAsync(hwnd, false);
@@ -1027,7 +1069,7 @@ LRESULT CALLBACK HostWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
 
 } // namespace
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int)
 {
     g_instance = instance;
 
@@ -1089,6 +1131,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     // Also picks up windows a previous instance left hidden (e.g. across a
     // self-update).
     SyncHiddenTrayIcons();
+
+    if (RemovePreviousVersion()) {
+        const bool manual = wcsstr(commandLine, kUpdatedManuallyArgument) != nullptr;
+        PostMessageW(g_hostWindow, kUpdatedMessage, manual ? 1 : 0, 0);
+    }
 
     CheckForUpdatesAsync(g_hostWindow, false);
     SetTimer(g_hostWindow, kUpdateCheckTimerId, kUpdateCheckIntervalMs, nullptr);
