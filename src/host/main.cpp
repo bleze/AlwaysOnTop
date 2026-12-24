@@ -323,14 +323,125 @@ private:
     return elevated;
 }
 
+// Theming and closing, the same for all our dialogs.
+INT_PTR HandleCommonDialogMessage(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    switch (message) {
+    case WM_CTLCOLORDLG:
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN:
+        return HandleDialogColor(dialog, reinterpret_cast<HDC>(wParam));
+
+    case WM_SETTINGCHANGE:
+        if (IsThemeChange(message, lParam)) {
+            ApplyDialogTheme(dialog);
+        }
+        break;
+
+    case WM_COMMAND:
+        if (LOWORD(wParam) == IDOK || LOWORD(wParam) == IDCANCEL) {
+            EndDialog(dialog, IDOK);
+            return TRUE;
+        }
+        break;
+
+    default:
+        break;
+    }
+
+    return FALSE;
+}
+
+struct MessageDialogContent {
+    const wchar_t* text;
+    const wchar_t* icon; // IDI_INFORMATION and so on.
+};
+
+INT_PTR CALLBACK MessageDialogProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    switch (message) {
+    case WM_INITDIALOG: {
+        const auto& content = *reinterpret_cast<const MessageDialogContent*>(lParam);
+        HWND textControl = GetDlgItem(dialog, IDC_MESSAGE_TEXT);
+        HWND iconControl = GetDlgItem(dialog, IDC_MESSAGE_ICON);
+        SetWindowTextW(textControl, content.text);
+        HICON icon = nullptr;
+        if (SUCCEEDED(LoadIconMetric(nullptr, content.icon, LIM_LARGE, &icon))) {
+            SendMessageW(iconControl, STM_SETICON, reinterpret_cast<WPARAM>(icon), 0);
+        }
+
+        const auto getRect = [dialog](HWND control) {
+            RECT rect = {};
+            GetWindowRect(control, &rect);
+            MapWindowPoints(nullptr, dialog, reinterpret_cast<POINT*>(&rect), 2);
+            return rect;
+        };
+        const RECT textRect = getRect(textControl);
+        const RECT iconRect = getRect(iconControl);
+        const int iconHeight = iconRect.bottom - iconRect.top;
+
+        RECT needed = {0, 0, textRect.right - textRect.left, 0};
+        HDC dc = GetDC(textControl);
+        HGDIOBJ oldFont = SelectObject(dc, reinterpret_cast<HFONT>(SendMessageW(textControl, WM_GETFONT, 0, 0)));
+        DrawTextW(dc, content.text, -1, &needed, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+        SelectObject(dc, oldFont);
+        ReleaseDC(textControl, dc);
+
+        // Short text is centered on the icon; long text makes the dialog taller.
+        const int extra = (std::max)(0, static_cast<int>(needed.bottom) - iconHeight);
+        const int textTop = iconRect.top + (std::max)(0, (iconHeight - static_cast<int>(needed.bottom)) / 2);
+        SetWindowPos(
+            textControl, nullptr, textRect.left, textTop, textRect.right - textRect.left, needed.bottom,
+            SWP_NOZORDER | SWP_NOACTIVATE);
+        HWND button = GetDlgItem(dialog, IDOK);
+        const RECT buttonRect = getRect(button);
+        SetWindowPos(
+            button, nullptr, buttonRect.left, buttonRect.top + extra, 0, 0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        RECT window = {};
+        GetWindowRect(dialog, &window);
+        SetWindowPos(
+            dialog, HWND_TOPMOST, window.left, window.top - extra / 2, window.right - window.left,
+            window.bottom - window.top + extra, SWP_NOACTIVATE);
+
+        ApplyDialogTheme(dialog);
+        return TRUE;
+    }
+
+    case WM_DESTROY:
+        DestroyIcon(reinterpret_cast<HICON>(SendDlgItemMessageW(dialog, IDC_MESSAGE_ICON, STM_SETICON, 0, 0)));
+        break;
+
+    default:
+        break;
+    }
+
+    return HandleCommonDialogMessage(dialog, message, wParam, lParam);
+}
+
+// Like MessageBoxW with an OK button, which can't be shown in the dark theme.
+void ShowMessage(const std::wstring& text, UINT type)
+{
+    const MessageDialogContent content = {
+        text.c_str(),
+        type == MB_ICONERROR ? IDI_ERROR : type == MB_ICONWARNING ? IDI_WARNING : IDI_INFORMATION};
+    MessageBeep(type);
+    if (DialogBoxParamW(
+            g_instance,
+            MAKEINTRESOURCEW(IDD_MESSAGE),
+            g_hostWindow,
+            MessageDialogProc,
+            reinterpret_cast<LPARAM>(&content)) == -1) {
+        MessageBoxW(g_hostWindow, text.c_str(), L"AlwaysOnTop", type | MB_OK);
+    }
+}
+
 void ShowStartupError()
 {
-    MessageBoxW(
-        nullptr,
-        L"Failed to load AlwaysOnTopHook.dll or install system hooks.\n\n"
-        L"Make sure AlwaysOnTopHook.dll is in the same folder as AlwaysOnTop.exe.",
-        L"AlwaysOnTop",
-        MB_ICONERROR | MB_OK);
+    ShowMessage(
+        std::wstring(L"Failed to load ") + kHookDllName + L" or install system hooks.\n\nMake sure " +
+            kHookDllName + L" is in the same folder as AlwaysOnTop.exe.",
+        MB_ICONERROR);
 }
 
 void ShowAboutDialog()
@@ -371,40 +482,15 @@ INT_PTR CALLBACK AboutDialogProc(HWND dialog, UINT message, WPARAM wParam, LPARA
     case WM_INITDIALOG: {
         ApplyDialogTheme(dialog);
         UpdateAboutTitleFont(dialog);
-        SetWindowPos(
-            dialog,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(dialog, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         return TRUE;
     }
-
-    case WM_CTLCOLORDLG:
-    case WM_CTLCOLORSTATIC:
-    case WM_CTLCOLORBTN:
-        return HandleDialogColor(dialog, reinterpret_cast<HDC>(wParam));
-
-    case WM_SETTINGCHANGE:
-        if (IsThemeChange(message, lParam)) {
-            ApplyDialogTheme(dialog);
-        }
-        break;
-
-    case WM_COMMAND:
-        if (LOWORD(wParam) == IDOK || LOWORD(wParam) == IDCANCEL) {
-            EndDialog(dialog, IDOK);
-            return TRUE;
-        }
-        break;
 
     default:
         break;
     }
 
-    return FALSE;
+    return HandleCommonDialogMessage(dialog, message, wParam, lParam);
 }
 
 // Returns an icon this process owns (the caller destroys it): the process
@@ -673,11 +759,7 @@ void RestartElevated()
     if (!ShellExecuteExW(&executeInfo)) {
         // ERROR_CANCELLED just means the user declined the UAC prompt.
         if (GetLastError() != ERROR_CANCELLED) {
-            MessageBoxW(
-                g_hostWindow,
-                L"Couldn't restart AlwaysOnTop as administrator.",
-                L"AlwaysOnTop",
-                MB_ICONWARNING | MB_OK);
+            ShowMessage(L"Couldn't restart AlwaysOnTop as administrator.", MB_ICONWARNING);
         }
         return;
     }
@@ -692,15 +774,14 @@ void HandleUpdateResult(const UpdateResult& result)
 {
     if (result.hasError) {
         if (result.manual) {
-            MessageBoxW(g_hostWindow, result.message.c_str(), L"AlwaysOnTop", MB_ICONWARNING | MB_OK);
+            ShowMessage(result.message, MB_ICONWARNING);
         }
         return;
     }
 
     if (result.upToDate) {
         if (result.manual) {
-            const std::wstring text = L"You're on the latest version (" + result.version + L").";
-            MessageBoxW(g_hostWindow, text.c_str(), L"AlwaysOnTop", MB_ICONINFORMATION | MB_OK);
+            ShowMessage(L"You're on the latest version (" + result.version + L").", MB_ICONINFORMATION);
         }
         return;
     }
@@ -950,6 +1031,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
 {
     g_instance = instance;
 
+    // First, since even the "already running" message is themed.
+    INITCOMMONCONTROLSEX commonControls = {};
+    commonControls.dwSize = sizeof(commonControls);
+    commonControls.dwICC = ICC_STANDARD_CLASSES;
+    InitCommonControlsEx(&commonControls);
+    AllowSystemTheme();
+
     // A self-update relaunches the new exe right as the old instance is
     // tearing down; retry briefly instead of immediately reporting "already
     // running" so that race doesn't strand the user on the old version.
@@ -967,19 +1055,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     }
 
     if (mutex == nullptr) {
-        MessageBoxW(
-            nullptr,
-            L"AlwaysOnTop is already running.",
-            L"AlwaysOnTop",
-            MB_ICONINFORMATION | MB_OK);
+        ShowMessage(L"AlwaysOnTop is already running.", MB_ICONINFORMATION);
         return 0;
     }
 
-    INITCOMMONCONTROLSEX commonControls = {};
-    commonControls.dwSize = sizeof(commonControls);
-    commonControls.dwICC = ICC_STANDARD_CLASSES;
-    InitCommonControlsEx(&commonControls);
-    AllowSystemTheme();
     // For the shell icons and names in Manage Windows.
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE))) {
         OutputDebugStringW(L"AlwaysOnTop: COM unavailable, Manage Windows will lack some icons\n");
