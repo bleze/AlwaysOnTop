@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(AlwaysOnTop VERSION 0.6.0 LANGUAGES CXX)
+project(AlwaysOnTop VERSION 0.7.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -33,6 +33,12 @@ set_target_properties(AlwaysOnTopHook PROPERTIES OUTPUT_NAME "AlwaysOnTopHook-${
 
 add_executable(AlwaysOnTop WIN32
     src/host/main.cpp
+    src/host/ManagedWindows.h
+    src/host/ManagedWindows.cpp
+    src/host/ManageWindow.h
+    src/host/ManageWindow.cpp
+    src/host/Theme.h
+    src/host/Theme.cpp
     src/host/Updater.h
     src/host/Updater.cpp
     resources/AlwaysOnTop.rc
@@ -40,7 +46,7 @@ add_executable(AlwaysOnTop WIN32
 
 target_include_directories(AlwaysOnTop PRIVATE include resources ${CMAKE_BINARY_DIR}/generated)
 target_compile_definitions(AlwaysOnTop PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
-target_link_libraries(AlwaysOnTop PRIVATE user32 shell32 comctl32 dwmapi uxtheme winhttp version)
+target_link_libraries(AlwaysOnTop PRIVATE user32 shell32 comctl32 dwmapi uxtheme shcore winhttp version d2d1 dwrite oleacc ole32 oleaut32 propsys)
 
 # The manifest is embedded manually via RT_MANIFEST in AlwaysOnTop.rc (for
 # Common Controls v6 + DPI awareness); disable the linker's own manifest

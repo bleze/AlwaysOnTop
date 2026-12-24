@@ -1,8 +1,28 @@
+<img src="docs/icon.png" alt="" width="96">
+
 # AlwaysOnTop
 
 A lightweight Windows tray utility that adds **Always on Top** and **Hide Window** to every window's system menu.
 
 Right-click a window title bar (or its taskbar button, or press Alt+Space) and toggle **Always on Top** with a checkmark showing the current state, or choose **Hide Window** to make it fully invisible. Hidden windows have no title bar to right-click, so they can only be restored from the tray icon's **Manage Windows** dialog.
+
+## Screenshots
+
+**Manage Windows** shows everything you've pinned or hidden. Drag a pinned window to choose what sits in front.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/manage-dark.png">
+  <img src="docs/manage-light.png" alt="The Manage Windows window, listing pinned windows with Unpin buttons and hidden windows with Show buttons" width="538">
+</picture>
+
+The tray menu:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/menu-dark.png">
+  <img src="docs/menu-light.png" alt="The tray menu: Manage Windows, Restart as Administrator, Check for Updates, About AlwaysOnTop and Quit" width="210">
+</picture>
+
+Both follow the Windows light/dark setting.
 
 ## How it works
 
@@ -12,8 +32,8 @@ Right-click a window title bar (or its taskbar button, or press Alt+Space) and t
 - Selecting **Always on Top** toggles `HWND_TOPMOST` via `SetWindowPos`.
 - Selecting **Hide Window** calls `ShowWindow(SW_HIDE)` and tags the window so it shows up in the Manage Windows dialog.
 - Selecting **Hide in Tray** hides the window the same way but also gives it its own tray icon, using its process's icon and name; left-click it to restore the window, right-click for a menu. Use it for windows you want back quickly, and plain **Hide Window** for ones you just want out of the way.
-- The tray icon's **Manage Windows** dialog lists every pinned and/or hidden window (with its state) and can unpin/unhide them, individually or all at once.
-- The app follows the system light/dark theme setting for its own dialogs.
+- The tray icon's **Manage Windows** dialog lists every pinned and/or hidden window (with its state) and can unpin/unhide them, individually or all at once. Pinned windows are listed topmost first; drag one (or focus its handle and press the up/down arrow keys) to change which sits in front.
+- The app follows the system light/dark theme setting for its own dialogs and menus, and switches along with it.
 
 ## Build
 

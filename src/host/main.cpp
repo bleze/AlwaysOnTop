@@ -1,22 +1,22 @@
 #include "AlwaysOnTop/Shared.h"
 #include "AlwaysOnTop/Version.h"
 
+#include "ManageWindow.h"
+#include "ManagedWindows.h"
+#include "Theme.h"
 #include "Updater.h"
 #include "resource.h"
 
 #include <commctrl.h>
-#include <dwmapi.h>
+#include <objbase.h>
 #include <shellapi.h>
+#include <shellscalingapi.h>
 #include <uxtheme.h>
 
 #include <algorithm>
 #include <memory>
 #include <string>
 #include <vector>
-
-#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
-#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
-#endif
 
 namespace {
 
@@ -39,8 +39,17 @@ constexpr wchar_t kMutexName[] = L"Global\\AlwaysOnTop_SingleInstance";
 // own.
 constexpr wchar_t kHookDllName[] = L"AlwaysOnTopHook-" AOT_VERSION_STRING_W L".dll";
 constexpr wchar_t kHookDllPrefix[] = L"AlwaysOnTopHook";
-constexpr int kMenuIconSize = 16;
-constexpr int kMenuItemHeight = 22;
+// Code points shared by Segoe Fluent Icons (Windows 11) and Segoe MDL2 Assets
+// (Windows 10).
+constexpr wchar_t kManageGlyph = 0xE7C4;
+constexpr wchar_t kElevateGlyph = 0xEA18;
+constexpr wchar_t kUpdateGlyph = 0xE895;
+constexpr wchar_t kAboutGlyph = 0xE946;
+constexpr wchar_t kQuitGlyph = 0xE711;
+constexpr wchar_t kRestoreGlyph = 0xE923;
+// Posted to the About dialog so it reapplies its title font after the dialog
+// manager has finished its own DPI rescaling.
+constexpr UINT kUpdateTitleFontMessage = WM_APP + 2;
 constexpr wchar_t kAboutMenuText[] = L"&About AlwaysOnTop...";
 constexpr wchar_t kManageMenuText[] = L"&Manage Windows...";
 constexpr wchar_t kCheckUpdatesMenuText[] = L"Check for &Updates";
@@ -60,17 +69,14 @@ using UnhookOnlyFn = void (*)();
 HINSTANCE g_instance = nullptr;
 HWND g_hostWindow = nullptr;
 NOTIFYICONDATAW g_trayIcon = {};
-HMENU g_trayMenu = nullptr;
 HICON g_appIcon = nullptr;
-HICON g_quitIcon = nullptr;
-HICON g_manageIcon = nullptr;
-HICON g_updateIcon = nullptr;
-HICON g_shieldIcon = nullptr;
+bool g_elevated = false;
 HMODULE g_hookModule = nullptr;
 StartHooksFn g_startHooks = nullptr;
 StopHooksFn g_stopHooks = nullptr;
 UnhookOnlyFn g_unhookOnly = nullptr;
 HBRUSH g_darkDialogBrush = nullptr;
+HFONT g_aboutTitleFont = nullptr;
 UINT g_hiddenStateChangedMessage = 0;
 UINT g_taskbarCreatedMessage = 0;
 
@@ -84,100 +90,43 @@ std::vector<HiddenTrayIcon> g_hiddenTrayIcons;
 UINT g_nextHiddenTrayIconId = kFirstHiddenTrayIconId;
 
 INT_PTR CALLBACK AboutDialogProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam);
-INT_PTR CALLBACK ManageDialogProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam);
 
-[[nodiscard]] bool IsSystemDarkModeEnabled()
+[[nodiscard]] bool IsDialogDark(HWND dialog)
 {
-    DWORD value = 1;
-    DWORD size = sizeof(value);
-    const LSTATUS status = RegGetValueW(
-        HKEY_CURRENT_USER,
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-        L"AppsUseLightTheme",
-        RRF_RT_REG_DWORD,
-        nullptr,
-        &value,
-        &size);
-    return status == ERROR_SUCCESS && value == 0;
+    return GetWindowLongPtrW(dialog, GWLP_USERDATA) != 0;
 }
 
-void ApplyDarkTitleBar(HWND hwnd, bool dark)
+BOOL CALLBACK ApplyControlThemeProc(HWND control, LPARAM dark)
 {
-    const BOOL enabled = dark ? TRUE : FALSE;
-    DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &enabled, sizeof(enabled));
-}
-
-void ApplyDarkListView(HWND listView, bool dark)
-{
-    if (dark) {
-        SetWindowTheme(listView, L"DarkMode_Explorer", nullptr);
-        ListView_SetBkColor(listView, RGB(32, 32, 32));
-        ListView_SetTextColor(listView, RGB(240, 240, 240));
-        ListView_SetTextBkColor(listView, RGB(32, 32, 32));
-    } else {
-        SetWindowTheme(listView, L"Explorer", nullptr);
-        ListView_SetBkColor(listView, GetSysColor(COLOR_WINDOW));
-        ListView_SetTextColor(listView, GetSysColor(COLOR_WINDOWTEXT));
-        ListView_SetTextBkColor(listView, GetSysColor(COLOR_WINDOW));
+    wchar_t className[32] = {};
+    GetClassNameW(control, className, static_cast<int>(std::size(className)));
+    if (_wcsicmp(className, WC_BUTTONW) == 0) {
+        SetWindowTheme(control, dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
     }
+    return TRUE;
 }
 
-void DrawOwnerButton(const DRAWITEMSTRUCT& item, bool dark)
+void ApplyDialogTheme(HWND dialog)
 {
-    const bool pressed = (item.itemState & ODS_SELECTED) != 0;
-    const bool focused = (item.itemState & ODS_FOCUS) != 0;
-    const bool isDefault = item.CtlID == IDOK;
-
-    const COLORREF fill = dark
-        ? (pressed ? RGB(20, 20, 20) : RGB(51, 51, 51))
-        : (pressed ? RGB(200, 200, 200) : RGB(225, 225, 225));
-    const COLORREF border = isDefault
-        ? RGB(0, 120, 215)
-        : (dark ? RGB(90, 90, 90) : RGB(160, 160, 160));
-    const COLORREF text = dark ? RGB(240, 240, 240) : RGB(0, 0, 0);
-
-    HBRUSH brush = CreateSolidBrush(fill);
-    HPEN pen = CreatePen(PS_SOLID, isDefault ? 2 : 1, border);
-    HBRUSH oldBrush = static_cast<HBRUSH>(SelectObject(item.hDC, brush));
-    HPEN oldPen = static_cast<HPEN>(SelectObject(item.hDC, pen));
-
-    Rectangle(item.hDC, item.rcItem.left, item.rcItem.top, item.rcItem.right, item.rcItem.bottom);
-
-    SelectObject(item.hDC, oldBrush);
-    SelectObject(item.hDC, oldPen);
-    DeleteObject(brush);
-    DeleteObject(pen);
-
-    wchar_t caption[128] = {};
-    GetWindowTextW(item.hwndItem, caption, static_cast<int>(std::size(caption)));
-
-    RECT textRect = item.rcItem;
-    SetBkMode(item.hDC, TRANSPARENT);
-    SetTextColor(item.hDC, text);
-    HFONT font = reinterpret_cast<HFONT>(SendMessageW(item.hwndItem, WM_GETFONT, 0, 0));
-    HFONT oldFont = static_cast<HFONT>(SelectObject(item.hDC, font));
-    DrawTextW(item.hDC, caption, -1, &textRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    SelectObject(item.hDC, oldFont);
-
-    if (focused) {
-        RECT focusRect = item.rcItem;
-        InflateRect(&focusRect, -3, -3);
-        DrawFocusRect(item.hDC, &focusRect);
-    }
+    const bool dark = IsSystemDarkModeEnabled();
+    SetWindowLongPtrW(dialog, GWLP_USERDATA, dark ? 1 : 0);
+    ApplyDarkTitleBar(dialog, dark);
+    EnumChildWindows(dialog, ApplyControlThemeProc, dark ? 1 : 0);
+    RedrawWindow(dialog, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
 }
 
-INT_PTR HandleDarkDialogColor(bool dark, HDC hdc)
+INT_PTR HandleDialogColor(HWND dialog, HDC hdc)
 {
-    if (!dark) {
+    if (!IsDialogDark(dialog)) {
         return FALSE;
     }
 
     if (g_darkDialogBrush == nullptr) {
-        g_darkDialogBrush = CreateSolidBrush(RGB(32, 32, 32));
+        g_darkDialogBrush = CreateSolidBrush(kDarkBackground);
     }
 
-    SetTextColor(hdc, RGB(240, 240, 240));
-    SetBkColor(hdc, RGB(32, 32, 32));
+    SetTextColor(hdc, kDarkText);
+    SetBkColor(hdc, kDarkBackground);
     return reinterpret_cast<INT_PTR>(g_darkDialogBrush);
 }
 
@@ -290,117 +239,132 @@ void UnloadHookModuleForUpdate()
     g_unhookOnly = nullptr;
 }
 
-template <typename DrawGlyphFn>
-[[nodiscard]] HICON CreateGlyphIcon(int size, COLORREF color, DrawGlyphFn drawGlyph)
+// Renders one icon-font glyph as the premultiplied 32-bit bitmap themed menus
+// expect. The caller deletes it.
+[[nodiscard]] HBITMAP CreateGlyphBitmap(wchar_t glyph, int size, COLORREF color)
 {
-    HDC screenDc = GetDC(nullptr);
-    HDC colorDc = CreateCompatibleDC(screenDc);
-    HDC maskDc = CreateCompatibleDC(screenDc);
-
-    HBITMAP colorBitmap = CreateCompatibleBitmap(screenDc, size, size);
-    HBITMAP maskBitmap = CreateBitmap(size, size, 1, 1, nullptr);
-    ReleaseDC(nullptr, screenDc);
-
-    HBITMAP oldColorBitmap = static_cast<HBITMAP>(SelectObject(colorDc, colorBitmap));
-    HBITMAP oldMaskBitmap = static_cast<HBITMAP>(SelectObject(maskDc, maskBitmap));
-
-    RECT full = {0, 0, size, size};
-    FillRect(maskDc, &full, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
-    FillRect(colorDc, &full, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-
-    HPEN colorPen = CreatePen(PS_SOLID, 2, color);
-    HPEN maskPen = CreatePen(PS_SOLID, 2, RGB(0, 0, 0));
-    HPEN oldColorPen = static_cast<HPEN>(SelectObject(colorDc, colorPen));
-    HPEN oldMaskPen = static_cast<HPEN>(SelectObject(maskDc, maskPen));
-
-    drawGlyph(colorDc, size);
-    drawGlyph(maskDc, size);
-
-    SelectObject(colorDc, oldColorPen);
-    SelectObject(maskDc, oldMaskPen);
-    DeleteObject(colorPen);
-    DeleteObject(maskPen);
-
-    SelectObject(colorDc, oldColorBitmap);
-    SelectObject(maskDc, oldMaskBitmap);
-    DeleteDC(colorDc);
-    DeleteDC(maskDc);
-
-    ICONINFO iconInfo = {};
-    iconInfo.fIcon = TRUE;
-    iconInfo.hbmColor = colorBitmap;
-    iconInfo.hbmMask = maskBitmap;
-
-    HICON icon = CreateIconIndirect(&iconInfo);
-
-    DeleteObject(colorBitmap);
-    DeleteObject(maskBitmap);
-
-    return icon;
-}
-
-[[nodiscard]] HICON CreateQuitIcon(int size)
-{
-    return CreateGlyphIcon(size, RGB(196, 43, 28), [](HDC dc, int s) {
-        const int inset = s / 4;
-        MoveToEx(dc, inset, inset, nullptr);
-        LineTo(dc, s - inset, s - inset);
-        MoveToEx(dc, s - inset, inset, nullptr);
-        LineTo(dc, inset, s - inset);
-    });
-}
-
-[[nodiscard]] HICON CreateManageIcon(int size)
-{
-    return CreateGlyphIcon(size, RGB(60, 110, 200), [](HDC dc, int s) {
-        const int left = s / 5;
-        const int right = s - s / 5;
-        for (int y : {s / 4, s / 2, (s * 3) / 4}) {
-            MoveToEx(dc, left, y, nullptr);
-            LineTo(dc, right, y);
-        }
-    });
-}
-
-[[nodiscard]] HICON CreateUpdateIcon(int size)
-{
-    return CreateGlyphIcon(size, RGB(46, 160, 67), [](HDC dc, int s) {
-        const int midX = s / 2;
-        const int top = s / 5;
-        const int bottom = (s * 3) / 5;
-        MoveToEx(dc, midX, top, nullptr);
-        LineTo(dc, midX, bottom);
-        MoveToEx(dc, midX - s / 5, bottom - s / 5, nullptr);
-        LineTo(dc, midX, bottom);
-        LineTo(dc, midX + s / 5, bottom - s / 5);
-        MoveToEx(dc, s / 5, (s * 4) / 5, nullptr);
-        LineTo(dc, s - s / 5, (s * 4) / 5);
-    });
-}
-
-void DrawMenuIconAndText(const DRAWITEMSTRUCT& item, HICON icon, const wchar_t* text)
-{
-    const bool selected = (item.itemState & ODS_SELECTED) != 0;
-    HBRUSH background = CreateSolidBrush(GetSysColor(selected ? COLOR_HIGHLIGHT : COLOR_MENU));
-    FillRect(item.hDC, &item.rcItem, background);
-    DeleteObject(background);
-
-    const int iconX = item.rcItem.left + 6;
-    const int iconY = item.rcItem.top +
-        (item.rcItem.bottom - item.rcItem.top - kMenuIconSize) / 2;
-    if (icon != nullptr) {
-        DrawIconEx(item.hDC, iconX, iconY, icon, kMenuIconSize, kMenuIconSize, 0, nullptr, DI_NORMAL);
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = size;
+    info.bmiHeader.biHeight = -size;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bitmap = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (bitmap == nullptr) {
+        return nullptr;
     }
 
-    RECT textRect = item.rcItem;
-    textRect.left += 6 + kMenuIconSize + 8;
-    SetBkMode(item.hDC, TRANSPARENT);
-    SetTextColor(item.hDC, GetSysColor(selected ? COLOR_HIGHLIGHTTEXT : COLOR_MENUTEXT));
-    HFONT oldFont = static_cast<HFONT>(
-        SelectObject(item.hDC, GetStockObject(DEFAULT_GUI_FONT)));
-    DrawTextW(item.hDC, text, -1, &textRect, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
-    SelectObject(item.hDC, oldFont);
+    HDC dc = CreateCompatibleDC(nullptr);
+    HGDIOBJ oldBitmap = SelectObject(dc, bitmap);
+
+    const auto createFont = [size](const wchar_t* face) {
+        return CreateFontW(
+            -size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, face);
+    };
+    constexpr wchar_t kFluentFont[] = L"Segoe Fluent Icons";
+    HFONT font = createFont(kFluentFont);
+    HGDIOBJ oldFont = SelectObject(dc, font);
+    wchar_t actualFace[LF_FACESIZE] = {};
+    GetTextFaceW(dc, static_cast<int>(std::size(actualFace)), actualFace);
+    if (_wcsicmp(actualFace, kFluentFont) != 0) {
+        SelectObject(dc, oldFont);
+        DeleteObject(font);
+        font = createFont(L"Segoe MDL2 Assets");
+        SelectObject(dc, font);
+    }
+
+    // White on black, so each pixel's brightness is the glyph's coverage.
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(255, 255, 255));
+    RECT rect = {0, 0, size, size};
+    DrawTextW(dc, &glyph, 1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    GdiFlush();
+
+    auto* pixels = static_cast<DWORD*>(bits);
+    for (int i = 0; i < size * size; ++i) {
+        const DWORD alpha = pixels[i] & 0xFF;
+        const DWORD red = GetRValue(color) * alpha / 255;
+        const DWORD green = GetGValue(color) * alpha / 255;
+        const DWORD blue = GetBValue(color) * alpha / 255;
+        pixels[i] = (alpha << 24) | (red << 16) | (green << 8) | blue;
+    }
+
+    SelectObject(dc, oldFont);
+    SelectObject(dc, oldBitmap);
+    DeleteObject(font);
+    DeleteDC(dc);
+    return bitmap;
 }
+
+// A popup menu drawn by Windows itself, with icons in the current theme's text
+// color and sized for the monitor it opens on. Build one each time it's shown.
+class PopupMenu {
+public:
+    explicit PopupMenu(POINT position) : menu_(CreatePopupMenu()), position_(position)
+    {
+        UINT dpiX = USER_DEFAULT_SCREEN_DPI;
+        UINT dpiY = USER_DEFAULT_SCREEN_DPI;
+        GetDpiForMonitor(MonitorFromPoint(position, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &dpiX, &dpiY);
+        iconSize_ = GetSystemMetricsForDpi(SM_CXSMICON, dpiX);
+        iconColor_ = IsSystemDarkModeEnabled() ? kDarkText : GetSysColor(COLOR_MENUTEXT);
+    }
+
+    ~PopupMenu()
+    {
+        DestroyMenu(menu_);
+        for (HBITMAP bitmap : bitmaps_) {
+            DeleteObject(bitmap);
+        }
+    }
+
+    PopupMenu(const PopupMenu&) = delete;
+    PopupMenu& operator=(const PopupMenu&) = delete;
+
+    void AddItem(UINT id, const wchar_t* text, wchar_t glyph)
+    {
+        AppendMenuW(menu_, MF_STRING, id, text);
+        HBITMAP bitmap = CreateGlyphBitmap(glyph, iconSize_, iconColor_);
+        if (bitmap == nullptr) {
+            return;
+        }
+        bitmaps_.push_back(bitmap);
+        MENUITEMINFOW info = {};
+        info.cbSize = sizeof(info);
+        info.fMask = MIIM_BITMAP;
+        info.hbmpItem = bitmap;
+        SetMenuItemInfoW(menu_, id, FALSE, &info);
+    }
+
+    void AddSeparator() { AppendMenuW(menu_, MF_SEPARATOR, 0, nullptr); }
+
+    void SetDefault(UINT id) { SetMenuDefaultItem(menu_, id, FALSE); }
+
+    // Returns the chosen command, or 0 if the menu was dismissed.
+    [[nodiscard]] UINT Show()
+    {
+        SetForegroundWindow(g_hostWindow);
+        const UINT command = static_cast<UINT>(TrackPopupMenu(
+            menu_,
+            TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+            position_.x,
+            position_.y,
+            0,
+            g_hostWindow,
+            nullptr));
+        PostMessageW(g_hostWindow, WM_NULL, 0, 0);
+        return command;
+    }
+
+private:
+    HMENU menu_;
+    POINT position_;
+    int iconSize_ = 16;
+    COLORREF iconColor_ = 0;
+    std::vector<HBITMAP> bitmaps_;
+};
 
 [[nodiscard]] bool IsProcessElevated()
 {
@@ -416,16 +380,6 @@ void DrawMenuIconAndText(const DRAWITEMSTRUCT& item, HICON icon, const wchar_t* 
         elevation.TokenIsElevated != 0;
     CloseHandle(token);
     return elevated;
-}
-
-[[nodiscard]] HICON LoadShieldIcon()
-{
-    SHSTOCKICONINFO info = {};
-    info.cbSize = sizeof(info);
-    if (FAILED(SHGetStockIconInfo(SIID_SHIELD, SHGSI_ICON | SHGSI_SMALLICON, &info))) {
-        return nullptr;
-    }
-    return info.hIcon;
 }
 
 void ShowStartupError()
@@ -445,23 +399,37 @@ void ShowAboutDialog()
 
 void ShowManageDialog()
 {
-    DialogBoxW(g_instance, MAKEINTRESOURCEW(IDD_MANAGE), g_hostWindow, ManageDialogProc);
+    ShowManageWindow(g_instance, g_hostWindow);
+}
+
+void UpdateAboutTitleFont(HWND dialog)
+{
+    constexpr int kTitlePoints = 14;
+    HFONT font = CreateFontW(
+        -MulDiv(kTitlePoints, static_cast<int>(GetDpiForWindow(dialog)), 72),
+        0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    SendDlgItemMessageW(dialog, IDC_ABOUT_TITLE, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    if (g_aboutTitleFont != nullptr) {
+        DeleteObject(g_aboutTitleFont);
+    }
+    g_aboutTitleFont = font;
 }
 
 INT_PTR CALLBACK AboutDialogProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam)
 {
     switch (message) {
-    case WM_INITDIALOG: {
-        const bool dark = IsSystemDarkModeEnabled();
-        SetWindowLongPtrW(dialog, GWLP_USERDATA, dark ? 1 : 0);
-        ApplyDarkTitleBar(dialog, dark);
+    case WM_DPICHANGED:
+        PostMessageW(dialog, kUpdateTitleFontMessage, 0, 0);
+        break;
 
-        SendDlgItemMessageW(
-            dialog,
-            IDC_ABOUT_TITLE,
-            WM_SETFONT,
-            reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)),
-            TRUE);
+    case kUpdateTitleFontMessage:
+        UpdateAboutTitleFont(dialog);
+        return TRUE;
+
+    case WM_INITDIALOG: {
+        ApplyDialogTheme(dialog);
+        UpdateAboutTitleFont(dialog);
         SetWindowPos(
             dialog,
             HWND_TOPMOST,
@@ -475,18 +443,14 @@ INT_PTR CALLBACK AboutDialogProc(HWND dialog, UINT message, WPARAM wParam, LPARA
 
     case WM_CTLCOLORDLG:
     case WM_CTLCOLORSTATIC:
-        return HandleDarkDialogColor(
-            GetWindowLongPtrW(dialog, GWLP_USERDATA) != 0,
-            reinterpret_cast<HDC>(wParam));
+    case WM_CTLCOLORBTN:
+        return HandleDialogColor(dialog, reinterpret_cast<HDC>(wParam));
 
-    case WM_DRAWITEM: {
-        auto* drawItem = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
-        if (drawItem != nullptr && drawItem->CtlType == ODT_BUTTON) {
-            DrawOwnerButton(*drawItem, GetWindowLongPtrW(dialog, GWLP_USERDATA) != 0);
-            return TRUE;
+    case WM_SETTINGCHANGE:
+        if (IsThemeChange(message, lParam)) {
+            ApplyDialogTheme(dialog);
         }
         break;
-    }
 
     case WM_COMMAND:
         if (LOWORD(wParam) == IDOK || LOWORD(wParam) == IDCANCEL) {
@@ -500,184 +464,6 @@ INT_PTR CALLBACK AboutDialogProc(HWND dialog, UINT message, WPARAM wParam, LPARA
     }
 
     return FALSE;
-}
-
-[[nodiscard]] bool IsExcludedWindowClass(HWND hwnd)
-{
-    wchar_t className[64] = {};
-    if (GetClassNameW(hwnd, className, static_cast<int>(std::size(className))) == 0) {
-        return true;
-    }
-
-    return wcscmp(className, L"Shell_TrayWnd") == 0 ||
-        wcscmp(className, L"Progman") == 0 ||
-        wcscmp(className, L"WorkerW") == 0;
-}
-
-// Task Manager's topmost state belongs to its own setting (see
-// IsTaskManagerWindow), so it's never listed as pinned or unpinned from here.
-[[nodiscard]] bool IsPinned(HWND hwnd)
-{
-    return (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0 && !IsTaskManagerWindow(hwnd);
-}
-
-[[nodiscard]] bool IsHidden(HWND hwnd)
-{
-    return GetPropW(hwnd, kHiddenProp) != nullptr;
-}
-
-[[nodiscard]] bool IsHiddenInTray(HWND hwnd)
-{
-    return IsHidden(hwnd) && GetPropW(hwnd, kHiddenInTrayProp) != nullptr;
-}
-
-[[nodiscard]] std::wstring BuildStateText(bool pinned, bool hidden, bool inTray)
-{
-    const wchar_t* hiddenText = inTray ? L"Hidden in Tray" : L"Hidden";
-    if (pinned && hidden) {
-        return std::wstring(L"Pinned + ") + hiddenText;
-    }
-    if (pinned) {
-        return L"Pinned";
-    }
-    if (hidden) {
-        return hiddenText;
-    }
-    return L"";
-}
-
-BOOL CALLBACK CollectManagedWindowsProc(HWND hwnd, LPARAM lParam)
-{
-    auto* windows = reinterpret_cast<std::vector<HWND>*>(lParam);
-
-    if (GetParent(hwnd) != nullptr || IsExcludedWindowClass(hwnd)) {
-        return TRUE;
-    }
-
-    if (IsHidden(hwnd)) {
-        windows->push_back(hwnd);
-        return TRUE;
-    }
-
-    if (!IsPinned(hwnd) || !IsWindowVisible(hwnd) || GetSystemMenu(hwnd, FALSE) == nullptr) {
-        return TRUE;
-    }
-
-    wchar_t title[256] = {};
-    if (GetWindowTextW(hwnd, title, static_cast<int>(std::size(title))) == 0) {
-        return TRUE;
-    }
-
-    windows->push_back(hwnd);
-    return TRUE;
-}
-
-void PopulateManageList(HWND dialog)
-{
-    HWND listView = GetDlgItem(dialog, IDC_MANAGE_LIST);
-    ListView_DeleteAllItems(listView);
-
-    std::vector<HWND> windows;
-    EnumWindows(CollectManagedWindowsProc, reinterpret_cast<LPARAM>(&windows));
-
-    int index = 0;
-    for (HWND hwnd : windows) {
-        wchar_t title[256] = {};
-        GetWindowTextW(hwnd, title, static_cast<int>(std::size(title)));
-
-        LVITEMW item = {};
-        item.mask = LVIF_TEXT | LVIF_PARAM;
-        item.iItem = index;
-        item.pszText = title;
-        item.lParam = reinterpret_cast<LPARAM>(hwnd);
-        const int insertedIndex = ListView_InsertItem(listView, &item);
-        if (insertedIndex < 0) {
-            continue;
-        }
-
-        std::wstring state = BuildStateText(IsPinned(hwnd), IsHidden(hwnd), IsHiddenInTray(hwnd));
-        ListView_SetItemText(listView, insertedIndex, 1, state.data());
-        ++index;
-    }
-}
-
-[[nodiscard]] std::wstring GetWindowProcessPath(HWND hwnd)
-{
-    DWORD processId = 0;
-    GetWindowThreadProcessId(hwnd, &processId);
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
-    if (process == nullptr) {
-        return {};
-    }
-
-    std::wstring path(1024, L'\0');
-    DWORD size = static_cast<DWORD>(path.size());
-    const bool ok = QueryFullProcessImageNameW(process, 0, path.data(), &size) != FALSE;
-    CloseHandle(process);
-    if (!ok) {
-        return {};
-    }
-
-    path.resize(size);
-    return path;
-}
-
-// The executable's FileDescription (e.g. "Brave Browser"), falling back to its
-// file name without extension.
-[[nodiscard]] std::wstring GetProcessDisplayName(const std::wstring& processPath)
-{
-    if (processPath.empty()) {
-        return {};
-    }
-
-    DWORD ignored = 0;
-    const DWORD infoSize = GetFileVersionInfoSizeW(processPath.c_str(), &ignored);
-    if (infoSize > 0) {
-        std::vector<BYTE> info(infoSize);
-        if (GetFileVersionInfoW(processPath.c_str(), 0, infoSize, info.data())) {
-            struct LanguageCodePage {
-                WORD language;
-                WORD codePage;
-            };
-            LanguageCodePage* translations = nullptr;
-            UINT translationsSize = 0;
-            if (VerQueryValueW(
-                    info.data(),
-                    L"\\VarFileInfo\\Translation",
-                    reinterpret_cast<void**>(&translations),
-                    &translationsSize) &&
-                translationsSize >= sizeof(LanguageCodePage)) {
-                wchar_t subBlock[64] = {};
-                swprintf_s(
-                    subBlock,
-                    L"\\StringFileInfo\\%04x%04x\\FileDescription",
-                    translations[0].language,
-                    translations[0].codePage);
-
-                wchar_t* description = nullptr;
-                UINT descriptionLength = 0;
-                if (VerQueryValueW(
-                        info.data(),
-                        subBlock,
-                        reinterpret_cast<void**>(&description),
-                        &descriptionLength) &&
-                    descriptionLength > 1 && description[0] != L'\0') {
-                    return description;
-                }
-            }
-        }
-    }
-
-    std::wstring name = processPath;
-    const auto slash = name.find_last_of(L"\\/");
-    if (slash != std::wstring::npos) {
-        name.erase(0, slash + 1);
-    }
-    const auto dot = name.find_last_of(L'.');
-    if (dot != std::wstring::npos) {
-        name.erase(dot);
-    }
-    return name;
 }
 
 // Returns an icon this process owns (the caller destroys it): the process
@@ -803,150 +589,6 @@ void SyncHiddenTrayIcons()
     } else {
         SetTimer(g_hostWindow, kHiddenTraySyncTimerId, kHiddenTraySyncIntervalMs, nullptr);
     }
-}
-
-void UnhideWindow(HWND hwnd)
-{
-    ShowWindow(hwnd, SW_SHOW);
-    RemovePropW(hwnd, kHiddenProp);
-    RemovePropW(hwnd, kHiddenInTrayProp);
-}
-
-void RestoreWindow(HWND hwnd)
-{
-    if (hwnd == nullptr || !IsWindow(hwnd)) {
-        return;
-    }
-
-    if (IsPinned(hwnd)) {
-        SetWindowPos(
-            hwnd,
-            HWND_NOTOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    }
-
-    if (IsHidden(hwnd)) {
-        UnhideWindow(hwnd);
-    }
-}
-
-void RestoreSelectedWindows(HWND dialog)
-{
-    HWND listView = GetDlgItem(dialog, IDC_MANAGE_LIST);
-
-    int index = -1;
-    while ((index = ListView_GetNextItem(listView, index, LVNI_SELECTED)) != -1) {
-        LVITEMW item = {};
-        item.mask = LVIF_PARAM;
-        item.iItem = index;
-        ListView_GetItem(listView, &item);
-        RestoreWindow(reinterpret_cast<HWND>(item.lParam));
-    }
-
-    SyncHiddenTrayIcons();
-    PopulateManageList(dialog);
-}
-
-void RestoreAllWindows(HWND dialog)
-{
-    HWND listView = GetDlgItem(dialog, IDC_MANAGE_LIST);
-    const int count = ListView_GetItemCount(listView);
-
-    for (int index = 0; index < count; ++index) {
-        LVITEMW item = {};
-        item.mask = LVIF_PARAM;
-        item.iItem = index;
-        ListView_GetItem(listView, &item);
-        RestoreWindow(reinterpret_cast<HWND>(item.lParam));
-    }
-
-    SyncHiddenTrayIcons();
-    PopulateManageList(dialog);
-}
-
-void SetUpManageListColumns(HWND dialog)
-{
-    HWND listView = GetDlgItem(dialog, IDC_MANAGE_LIST);
-    ListView_SetExtendedListViewStyle(listView, LVS_EX_FULLROWSELECT);
-
-    LVCOLUMNW column = {};
-    column.mask = LVCF_TEXT | LVCF_WIDTH;
-
-    column.pszText = const_cast<LPWSTR>(L"Window");
-    column.cx = 180;
-    ListView_InsertColumn(listView, 0, &column);
-
-    column.pszText = const_cast<LPWSTR>(L"State");
-    column.cx = 90;
-    ListView_InsertColumn(listView, 1, &column);
-}
-
-INT_PTR CALLBACK ManageDialogProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam)
-{
-    switch (message) {
-    case WM_INITDIALOG: {
-        const bool dark = IsSystemDarkModeEnabled();
-        SetWindowLongPtrW(dialog, GWLP_USERDATA, dark ? 1 : 0);
-        ApplyDarkTitleBar(dialog, dark);
-
-        SetWindowPos(
-            dialog,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        SetUpManageListColumns(dialog);
-        ApplyDarkListView(GetDlgItem(dialog, IDC_MANAGE_LIST), dark);
-        PopulateManageList(dialog);
-        return TRUE;
-    }
-
-    case WM_CTLCOLORDLG:
-    case WM_CTLCOLORSTATIC:
-        return HandleDarkDialogColor(
-            GetWindowLongPtrW(dialog, GWLP_USERDATA) != 0,
-            reinterpret_cast<HDC>(wParam));
-
-    case WM_DRAWITEM: {
-        auto* drawItem = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
-        if (drawItem != nullptr && drawItem->CtlType == ODT_BUTTON) {
-            DrawOwnerButton(*drawItem, GetWindowLongPtrW(dialog, GWLP_USERDATA) != 0);
-            return TRUE;
-        }
-        break;
-    }
-
-    case WM_COMMAND:
-        switch (LOWORD(wParam)) {
-        case IDC_MANAGE_RESTORE_SELECTED:
-            RestoreSelectedWindows(dialog);
-            return TRUE;
-        case IDC_MANAGE_RESTORE_ALL:
-            RestoreAllWindows(dialog);
-            return TRUE;
-        case IDC_MANAGE_REFRESH:
-            PopulateManageList(dialog);
-            return TRUE;
-        case IDOK:
-        case IDCANCEL:
-            EndDialog(dialog, IDOK);
-            return TRUE;
-        default:
-            break;
-        }
-        break;
-
-    default:
-        break;
-    }
-
-    return FALSE;
 }
 
 void RemoveTrayIcon()
@@ -1139,16 +781,25 @@ void ShowTrayMenu()
     POINT cursor = {};
     GetCursorPos(&cursor);
 
-    SetForegroundWindow(g_hostWindow);
-    TrackPopupMenu(
-        g_trayMenu,
-        TPM_RIGHTALIGN | TPM_BOTTOMALIGN,
-        cursor.x,
-        cursor.y,
-        0,
-        g_hostWindow,
-        nullptr);
-    PostMessageW(g_hostWindow, WM_NULL, 0, 0);
+    UINT command = 0;
+    {
+        PopupMenu menu(cursor);
+        menu.AddItem(kManageMenuId, kManageMenuText, kManageGlyph);
+        menu.AddSeparator();
+        // Pointless once elevated, and there's no going back down from here.
+        if (!g_elevated) {
+            menu.AddItem(kRestartElevatedMenuId, kRestartElevatedMenuText, kElevateGlyph);
+        }
+        menu.AddItem(kCheckUpdatesMenuId, kCheckUpdatesMenuText, kUpdateGlyph);
+        menu.AddItem(kAboutMenuId, kAboutMenuText, kAboutGlyph);
+        menu.AddSeparator();
+        menu.AddItem(kQuitMenuId, kQuitMenuText, kQuitGlyph);
+        command = menu.Show();
+    }
+
+    if (command != 0) {
+        PostMessageW(g_hostWindow, WM_COMMAND, command, 0);
+    }
 }
 
 void RestoreHiddenWindowFromTray(HWND hwnd)
@@ -1162,29 +813,17 @@ void RestoreHiddenWindowFromTray(HWND hwnd)
 
 void ShowHiddenTrayIconMenu(HWND hwnd)
 {
-    HMENU menu = CreatePopupMenu();
-    if (menu == nullptr) {
-        return;
-    }
-
-    AppendMenuW(menu, MF_STRING, kRestoreHiddenMenuId, L"&Restore Window");
-    AppendMenuW(menu, MF_STRING, kManageMenuId, kManageMenuText);
-    SetMenuDefaultItem(menu, kRestoreHiddenMenuId, FALSE);
-
     POINT cursor = {};
     GetCursorPos(&cursor);
 
-    SetForegroundWindow(g_hostWindow);
-    const UINT command = static_cast<UINT>(TrackPopupMenu(
-        menu,
-        TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
-        cursor.x,
-        cursor.y,
-        0,
-        g_hostWindow,
-        nullptr));
-    PostMessageW(g_hostWindow, WM_NULL, 0, 0);
-    DestroyMenu(menu);
+    UINT command = 0;
+    {
+        PopupMenu menu(cursor);
+        menu.AddItem(kRestoreHiddenMenuId, L"&Restore Window", kRestoreGlyph);
+        menu.AddItem(kManageMenuId, kManageMenuText, kManageGlyph);
+        menu.SetDefault(kRestoreHiddenMenuId);
+        command = menu.Show();
+    }
 
     if (command == kRestoreHiddenMenuId) {
         RestoreHiddenWindowFromTray(hwnd);
@@ -1278,70 +917,24 @@ LRESULT CALLBACK HostWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         }
         return 0;
 
-    case WM_MEASUREITEM: {
-        auto* measure = reinterpret_cast<MEASUREITEMSTRUCT*>(lParam);
-        if (measure != nullptr && measure->CtlType == ODT_MENU) {
-            measure->itemWidth = 180;
-            measure->itemHeight = kMenuItemHeight;
-            return TRUE;
+    case WM_SETTINGCHANGE:
+        if (IsThemeChange(message, lParam)) {
+            RefreshMenuTheme();
         }
         break;
-    }
-
-    case WM_DRAWITEM: {
-        auto* drawItem = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
-        if (drawItem != nullptr && drawItem->CtlType == ODT_MENU) {
-            switch (drawItem->itemID) {
-            case kManageMenuId:
-                DrawMenuIconAndText(*drawItem, g_manageIcon, kManageMenuText);
-                return TRUE;
-            case kCheckUpdatesMenuId:
-                DrawMenuIconAndText(*drawItem, g_updateIcon, kCheckUpdatesMenuText);
-                return TRUE;
-            case kRestartElevatedMenuId:
-                DrawMenuIconAndText(*drawItem, g_shieldIcon, kRestartElevatedMenuText);
-                return TRUE;
-            case kAboutMenuId:
-                DrawMenuIconAndText(*drawItem, g_appIcon, kAboutMenuText);
-                return TRUE;
-            case kQuitMenuId:
-                DrawMenuIconAndText(*drawItem, g_quitIcon, kQuitMenuText);
-                return TRUE;
-            default:
-                break;
-            }
-        }
-        break;
-    }
 
     case WM_DESTROY:
         KillTimer(hwnd, kUpdateCheckTimerId);
         KillTimer(hwnd, kHiddenTraySyncTimerId);
         RemoveAllHiddenTrayIcons();
         RemoveTrayIcon();
-        if (g_trayMenu != nullptr) {
-            DestroyMenu(g_trayMenu);
-            g_trayMenu = nullptr;
-        }
         if (g_appIcon != nullptr) {
             DestroyIcon(g_appIcon);
             g_appIcon = nullptr;
         }
-        if (g_quitIcon != nullptr) {
-            DestroyIcon(g_quitIcon);
-            g_quitIcon = nullptr;
-        }
-        if (g_manageIcon != nullptr) {
-            DestroyIcon(g_manageIcon);
-            g_manageIcon = nullptr;
-        }
-        if (g_updateIcon != nullptr) {
-            DestroyIcon(g_updateIcon);
-            g_updateIcon = nullptr;
-        }
-        if (g_shieldIcon != nullptr) {
-            DestroyIcon(g_shieldIcon);
-            g_shieldIcon = nullptr;
+        if (g_aboutTitleFont != nullptr) {
+            DeleteObject(g_aboutTitleFont);
+            g_aboutTitleFont = nullptr;
         }
         if (g_darkDialogBrush != nullptr) {
             DeleteObject(g_darkDialogBrush);
@@ -1389,34 +982,11 @@ LRESULT CALLBACK HostWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
 
 [[nodiscard]] bool CreateTrayIcon()
 {
-    g_appIcon = LoadIconW(g_instance, MAKEINTRESOURCEW(IDI_APP_ICON));
-    if (g_appIcon == nullptr) {
+    // The size the tray actually shows, rather than a bigger one scaled down.
+    if (FAILED(LoadIconMetric(g_instance, MAKEINTRESOURCEW(IDI_APP_ICON), LIM_SMALL, &g_appIcon))) {
         g_appIcon = LoadIconW(nullptr, IDI_APPLICATION);
     }
-    g_quitIcon = CreateQuitIcon(kMenuIconSize);
-    g_manageIcon = CreateManageIcon(kMenuIconSize);
-    g_updateIcon = CreateUpdateIcon(kMenuIconSize);
-    const bool elevated = IsProcessElevated();
-    if (!elevated) {
-        g_shieldIcon = LoadShieldIcon();
-    }
-
-    g_trayMenu = CreatePopupMenu();
-    if (g_trayMenu == nullptr) {
-        return false;
-    }
-
-    AppendMenuW(g_trayMenu, MF_OWNERDRAW, kManageMenuId, nullptr);
-    AppendMenuW(g_trayMenu, MF_SEPARATOR, 0, nullptr);
-    // Pointless once elevated, and there's no going back down from here.
-    if (!elevated) {
-        AppendMenuW(g_trayMenu, MF_OWNERDRAW, kRestartElevatedMenuId, nullptr);
-    }
-    AppendMenuW(g_trayMenu, MF_OWNERDRAW, kCheckUpdatesMenuId, nullptr);
-    AppendMenuW(g_trayMenu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(g_trayMenu, MF_OWNERDRAW, kAboutMenuId, nullptr);
-    AppendMenuW(g_trayMenu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(g_trayMenu, MF_OWNERDRAW, kQuitMenuId, nullptr);
+    g_elevated = IsProcessElevated();
 
     g_trayIcon = {};
     g_trayIcon.cbSize = sizeof(g_trayIcon);
@@ -1427,8 +997,8 @@ LRESULT CALLBACK HostWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
     g_trayIcon.hIcon = g_appIcon;
     wcscpy_s(
         g_trayIcon.szTip,
-        elevated ? L"AlwaysOnTop (Administrator) - right-click title bars to pin or hide windows"
-                 : L"AlwaysOnTop - right-click title bars to pin or hide windows");
+        g_elevated ? L"AlwaysOnTop (Administrator) - right-click title bars to pin or hide windows"
+                   : L"AlwaysOnTop - right-click title bars to pin or hide windows");
 
     return Shell_NotifyIconW(NIM_ADD, &g_trayIcon) != FALSE;
 }
@@ -1466,8 +1036,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
 
     INITCOMMONCONTROLSEX commonControls = {};
     commonControls.dwSize = sizeof(commonControls);
-    commonControls.dwICC = ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES;
+    commonControls.dwICC = ICC_STANDARD_CLASSES;
     InitCommonControlsEx(&commonControls);
+    AllowSystemTheme();
+    // For the shell icons and names in Manage Windows.
+    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE))) {
+        OutputDebugStringW(L"AlwaysOnTop: COM unavailable, Manage Windows will lack some icons\n");
+    }
 
     if (!RegisterHostWindowClass() || !CreateHostWindow() || !CreateTrayIcon()) {
         CloseHandle(mutex);
