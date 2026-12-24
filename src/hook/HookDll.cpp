@@ -1,6 +1,8 @@
+#include "AlwaysOnTop/GlyphBitmap.h"
 #include "AlwaysOnTop/Shared.h"
 
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -64,6 +66,103 @@ void ToggleAlwaysOnTop(HWND hwnd)
         0,
         0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+// Shared by Segoe Fluent Icons (Windows 11) and Segoe MDL2 Assets (Windows 10).
+constexpr wchar_t kPinGlyph = 0xE718;
+constexpr wchar_t kHideGlyph = 0xED1A;
+constexpr wchar_t kHideInTrayGlyph = 0xE896;
+// Close to the visual size of Windows' own Restore/Minimize/Close icons.
+constexpr int kMenuGlyphSize = 12;
+// Rows are as tall as their bitmap needs, so this is what makes ours line up
+// with the ones around them.
+constexpr int kMenuBitmapHeight = 16;
+
+struct MenuGlyph {
+    wchar_t glyph;
+    UINT dpi;
+    COLORREF color;
+    HBITMAP bitmap;
+};
+
+// Menus only borrow their bitmaps, so each process keeps the few it needs
+// until the DLL is unloaded. Hooks run on any of the process's UI threads.
+SRWLOCK g_menuGlyphsLock = SRWLOCK_INIT;
+std::vector<MenuGlyph> g_menuGlyphs;
+
+[[nodiscard]] HBITMAP GetMenuGlyph(wchar_t glyph, UINT dpi, COLORREF color)
+{
+    AcquireSRWLockExclusive(&g_menuGlyphsLock);
+    HBITMAP bitmap = nullptr;
+    for (const MenuGlyph& known : g_menuGlyphs) {
+        if (known.glyph == glyph && known.dpi == dpi && known.color == color) {
+            bitmap = known.bitmap;
+            break;
+        }
+    }
+    if (bitmap == nullptr) {
+        const auto scale = [dpi](int size) { return MulDiv(size, static_cast<int>(dpi), USER_DEFAULT_SCREEN_DPI); };
+        bitmap = CreateGlyphBitmap(glyph, scale(kMenuGlyphSize), scale(kMenuBitmapHeight), color);
+        if (bitmap != nullptr) {
+            g_menuGlyphs.push_back({glyph, dpi, color, bitmap});
+        }
+    }
+    ReleaseSRWLockExclusive(&g_menuGlyphsLock);
+    return bitmap;
+}
+
+// Whether this process's menus are dark, which takes both the system setting
+// and the app having opted in. Only uxtheme knows, through exports that have
+// no names and exist from Windows 10 1809.
+[[nodiscard]] bool AreMenusDark()
+{
+    using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+    const auto getVersion =
+        reinterpret_cast<RtlGetVersionFn>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion"));
+    OSVERSIONINFOW version = {};
+    version.dwOSVersionInfoSize = sizeof(version);
+    if (getVersion == nullptr || getVersion(&version) != 0 || version.dwBuildNumber < 17763) {
+        return false;
+    }
+
+    HIGHCONTRASTW highContrast = {};
+    highContrast.cbSize = sizeof(highContrast);
+    if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(highContrast), &highContrast, 0) &&
+        (highContrast.dwFlags & HCF_HIGHCONTRASTON) != 0) {
+        return false;
+    }
+
+    // Not loaded means this process has no themed menus at all.
+    const HMODULE uxtheme = GetModuleHandleW(L"uxtheme.dll");
+    if (uxtheme == nullptr) {
+        return false;
+    }
+    using QueryFn = bool(WINAPI*)();
+    const auto shouldAppsUseDarkMode = reinterpret_cast<QueryFn>(GetProcAddress(uxtheme, MAKEINTRESOURCEA(132)));
+    const auto isDarkModeAllowedForApp = reinterpret_cast<QueryFn>(GetProcAddress(uxtheme, MAKEINTRESOURCEA(139)));
+    return shouldAppsUseDarkMode != nullptr && isDarkModeAllowedForApp != nullptr && shouldAppsUseDarkMode() &&
+        isDarkModeAllowedForApp();
+}
+
+// System menus show either the check mark or the bitmap, so a pinned window
+// gets its check mark in place of the pin.
+void SetMenuGlyphs(HWND hwnd, HMENU menu)
+{
+    const UINT dpi = GetDpiForWindow(hwnd);
+    const COLORREF color = AreMenusDark() ? RGB(255, 255, 255) : GetSysColor(COLOR_MENUTEXT);
+
+    const auto set = [&](UINT command, wchar_t glyph) {
+        MENUITEMINFOW info = {};
+        info.cbSize = sizeof(info);
+        info.fMask = MIIM_BITMAP;
+        info.hbmpItem = GetMenuGlyph(glyph, dpi, color);
+        if (info.hbmpItem != nullptr) {
+            SetMenuItemInfoW(menu, command, FALSE, &info);
+        }
+    };
+    set(kAlwaysOnTopCommandId, kPinGlyph);
+    set(kHideWindowCommandId, kHideGlyph);
+    set(kHideInTrayCommandId, kHideInTrayGlyph);
 }
 
 void UpdateMenuCheckState(HWND hwnd, HMENU menu)
@@ -206,6 +305,7 @@ void EnsureAlwaysOnTopMenu(HWND hwnd)
         L"Hide in &Tray");
     InsertMenuW(menu, insertPos + 2, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
 
+    SetMenuGlyphs(hwnd, menu);
     UpdateMenuCheckState(hwnd, menu);
 }
 
@@ -393,4 +493,12 @@ extern "C" __declspec(dllexport) void Aot_Stop()
 void Aot_SetInstance(HINSTANCE instance)
 {
     g_instance = instance;
+}
+
+void Aot_ReleaseMenuGlyphs()
+{
+    for (const MenuGlyph& glyph : g_menuGlyphs) {
+        DeleteObject(glyph.bitmap);
+    }
+    g_menuGlyphs.clear();
 }

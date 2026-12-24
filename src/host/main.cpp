@@ -1,3 +1,4 @@
+#include "AlwaysOnTop/GlyphBitmap.h"
 #include "AlwaysOnTop/Shared.h"
 #include "AlwaysOnTop/Version.h"
 
@@ -239,66 +240,6 @@ void UnloadHookModuleForUpdate()
     g_unhookOnly = nullptr;
 }
 
-// Renders one icon-font glyph as the premultiplied 32-bit bitmap themed menus
-// expect. The caller deletes it.
-[[nodiscard]] HBITMAP CreateGlyphBitmap(wchar_t glyph, int size, COLORREF color)
-{
-    BITMAPINFO info = {};
-    info.bmiHeader.biSize = sizeof(info.bmiHeader);
-    info.bmiHeader.biWidth = size;
-    info.bmiHeader.biHeight = -size;
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB;
-    void* bits = nullptr;
-    HBITMAP bitmap = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (bitmap == nullptr) {
-        return nullptr;
-    }
-
-    HDC dc = CreateCompatibleDC(nullptr);
-    HGDIOBJ oldBitmap = SelectObject(dc, bitmap);
-
-    const auto createFont = [size](const wchar_t* face) {
-        return CreateFontW(
-            -size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, face);
-    };
-    constexpr wchar_t kFluentFont[] = L"Segoe Fluent Icons";
-    HFONT font = createFont(kFluentFont);
-    HGDIOBJ oldFont = SelectObject(dc, font);
-    wchar_t actualFace[LF_FACESIZE] = {};
-    GetTextFaceW(dc, static_cast<int>(std::size(actualFace)), actualFace);
-    if (_wcsicmp(actualFace, kFluentFont) != 0) {
-        SelectObject(dc, oldFont);
-        DeleteObject(font);
-        font = createFont(L"Segoe MDL2 Assets");
-        SelectObject(dc, font);
-    }
-
-    // White on black, so each pixel's brightness is the glyph's coverage.
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, RGB(255, 255, 255));
-    RECT rect = {0, 0, size, size};
-    DrawTextW(dc, &glyph, 1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    GdiFlush();
-
-    auto* pixels = static_cast<DWORD*>(bits);
-    for (int i = 0; i < size * size; ++i) {
-        const DWORD alpha = pixels[i] & 0xFF;
-        const DWORD red = GetRValue(color) * alpha / 255;
-        const DWORD green = GetGValue(color) * alpha / 255;
-        const DWORD blue = GetBValue(color) * alpha / 255;
-        pixels[i] = (alpha << 24) | (red << 16) | (green << 8) | blue;
-    }
-
-    SelectObject(dc, oldFont);
-    SelectObject(dc, oldBitmap);
-    DeleteObject(font);
-    DeleteDC(dc);
-    return bitmap;
-}
-
 // A popup menu drawn by Windows itself, with icons in the current theme's text
 // color and sized for the monitor it opens on. Build one each time it's shown.
 class PopupMenu {
@@ -326,7 +267,7 @@ public:
     void AddItem(UINT id, const wchar_t* text, wchar_t glyph)
     {
         AppendMenuW(menu_, MF_STRING, id, text);
-        HBITMAP bitmap = CreateGlyphBitmap(glyph, iconSize_, iconColor_);
+        HBITMAP bitmap = CreateGlyphBitmap(glyph, iconSize_, iconSize_, iconColor_);
         if (bitmap == nullptr) {
             return;
         }

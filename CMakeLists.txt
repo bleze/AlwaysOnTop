@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(AlwaysOnTop VERSION 0.7.0 LANGUAGES CXX)
+project(AlwaysOnTop VERSION 0.7.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -14,11 +14,12 @@ configure_file(
 add_library(AlwaysOnTopHook SHARED
     src/hook/dllmain.cpp
     src/hook/HookDll.cpp
+    src/common/GlyphBitmap.cpp
 )
 
 target_include_directories(AlwaysOnTopHook PRIVATE include)
 target_compile_definitions(AlwaysOnTopHook PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
-target_link_libraries(AlwaysOnTopHook PRIVATE user32)
+target_link_libraries(AlwaysOnTopHook PRIVATE user32 gdi32)
 
 # Named per-version rather than a fixed "AlwaysOnTopHook.dll": this DLL is
 # injected via global hooks into essentially every window-owning process on
@@ -33,6 +34,7 @@ set_target_properties(AlwaysOnTopHook PROPERTIES OUTPUT_NAME "AlwaysOnTopHook-${
 
 add_executable(AlwaysOnTop WIN32
     src/host/main.cpp
+    src/common/GlyphBitmap.cpp
     src/host/ManagedWindows.h
     src/host/ManagedWindows.cpp
     src/host/ManageWindow.h
