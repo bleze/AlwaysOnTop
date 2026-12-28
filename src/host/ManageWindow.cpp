@@ -3,22 +3,18 @@
 #include "ManageWindow.h"
 
 #include "AlwaysOnTop/Shared.h"
+#include "DrawnWindow.h"
 #include "ManagedWindows.h"
-#include "Theme.h"
-#include "resource.h"
 
 #include <windowsx.h>
 
 #include <initguid.h>
 
 #include <d2d1.h>
-#include <dwmapi.h>
-#include <dwrite.h>
 #include <oleacc.h>
 #include <propkey.h>
 #include <propsys.h>
 #include <shellapi.h>
-#include <shellscalingapi.h>
 #include <shlobj.h>
 #include <wrl/client.h>
 
@@ -48,84 +44,12 @@ constexpr float kInitialWidth = 540;
 constexpr float kInitialHeight = 560;
 constexpr float kMinWidth = 440;
 constexpr float kMinHeight = 300;
-constexpr float kMargin = 20;
 constexpr float kPinnedTop = 44;
 constexpr float kRowHeight = 60;
 constexpr float kRowStep = 64;
 constexpr float kEmptyHeight = 60;
-constexpr float kFooterHeight = 64;
 constexpr float kButtonWidth = 86;
-constexpr float kButtonHeight = 32;
 constexpr float kIconSize = 28;
-
-struct Palette {
-    D2D1_COLOR_F background;
-    D2D1_COLOR_F card;
-    D2D1_COLOR_F heldCard;
-    D2D1_COLOR_F cardBorder;
-    D2D1_COLOR_F footer;
-    D2D1_COLOR_F text;
-    D2D1_COLOR_F secondaryText;
-    D2D1_COLOR_F button;
-    D2D1_COLOR_F buttonHover;
-    D2D1_COLOR_F buttonPressed;
-    D2D1_COLOR_F buttonBorder;
-    D2D1_COLOR_F accent;
-    D2D1_COLOR_F accentText;
-    D2D1_COLOR_F disabledText;
-};
-
-[[nodiscard]] D2D1_COLOR_F Gray(float level, float alpha = 1)
-{
-    return D2D1::ColorF(level, level, level, alpha);
-}
-
-[[nodiscard]] D2D1_COLOR_F SystemColor(int index)
-{
-    const COLORREF color = GetSysColor(index);
-    return D2D1::ColorF(GetRValue(color) / 255.0f, GetGValue(color) / 255.0f, GetBValue(color) / 255.0f);
-}
-
-// The user's accent color in the shade Windows itself uses for buttons.
-[[nodiscard]] D2D1_COLOR_F AccentColor(bool dark)
-{
-    BYTE palette[32] = {};
-    DWORD size = sizeof(palette);
-    if (RegGetValueW(
-            HKEY_CURRENT_USER,
-            L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent",
-            L"AccentPalette",
-            RRF_RT_REG_BINARY,
-            nullptr,
-            palette,
-            &size) == ERROR_SUCCESS &&
-        size == sizeof(palette)) {
-        // Eight RGBA colors, lightest first, with the accent itself at 3.
-        const BYTE* color = palette + (dark ? 1 : 4) * 4;
-        return D2D1::ColorF(color[0] / 255.0f, color[1] / 255.0f, color[2] / 255.0f);
-    }
-    return dark ? D2D1::ColorF(0x60CDFF) : D2D1::ColorF(0x005FB8);
-}
-
-[[nodiscard]] Palette MakePalette()
-{
-    if (IsHighContrastEnabled()) {
-        const D2D1_COLOR_F window = SystemColor(COLOR_WINDOW);
-        const D2D1_COLOR_F text = SystemColor(COLOR_WINDOWTEXT);
-        const D2D1_COLOR_F face = SystemColor(COLOR_BTNFACE);
-        return {window, window, window, text, window, text, text, face, face, face,
-                SystemColor(COLOR_BTNTEXT), SystemColor(COLOR_HIGHLIGHT), SystemColor(COLOR_HIGHLIGHTTEXT),
-                SystemColor(COLOR_GRAYTEXT)};
-    }
-    if (IsSystemDarkModeEnabled()) {
-        return {Gray(0.125f), Gray(1, 0.055f), Gray(0.22f), Gray(1, 0.08f), Gray(0, 0.18f), Gray(1),
-                Gray(1, 0.786f), Gray(1, 0.07f), Gray(1, 0.11f), Gray(1, 0.035f), Gray(1, 0.1f),
-                AccentColor(true), Gray(0), Gray(1, 0.36f)};
-    }
-    return {Gray(0.953f), Gray(1, 0.7f), Gray(1), Gray(0, 0.08f), Gray(0, 0.03f), Gray(0, 0.896f),
-            Gray(0, 0.62f), Gray(1, 0.8f), Gray(0.965f, 0.8f), Gray(0.94f, 0.6f), Gray(0, 0.16f),
-            AccentColor(false), Gray(1), Gray(0, 0.36f)};
-}
 
 // Premultiplied BGRA, top row first.
 struct IconPixels {
@@ -157,11 +81,6 @@ struct Element {
 [[nodiscard]] bool SameElement(const Element& a, const Element& b)
 {
     return a.kind == b.kind && a.window == b.window;
-}
-
-[[nodiscard]] bool Contains(const D2D1_RECT_F& rect, float x, float y)
-{
-    return x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
 }
 
 [[nodiscard]] std::shared_ptr<const IconPixels> LoadIconPixels(IShellItem* item, int size)
@@ -236,39 +155,39 @@ void LoadAppDetails(Row& row, int iconSize)
     row.icon = LoadIconPixels(item.Get(), iconSize);
 }
 
-class ManageWindow {
+class ManageWindow final : public DrawnWindow {
 public:
-    ManageWindow(HWND hwnd, HWND owner) : hwnd_(hwnd), owner_(owner) {}
-    ~ManageWindow() { ReleaseSurface(); }
-
-    ManageWindow(const ManageWindow&) = delete;
-    ManageWindow& operator=(const ManageWindow&) = delete;
+    ManageWindow(HWND hwnd, HWND owner) : DrawnWindow(hwnd), owner_(owner) {}
 
     [[nodiscard]] bool Initialize();
     LRESULT HandleMessage(UINT message, WPARAM wParam, LPARAM lParam);
 
-    // For the accessibility object.
-    [[nodiscard]] HWND Handle() const { return hwnd_; }
-    [[nodiscard]] const std::vector<Element>& Elements() const { return elements_; }
-    [[nodiscard]] int FocusIndex() const;
+    [[nodiscard]] int ControlCount() const override { return static_cast<int>(elements_.size()); }
+    [[nodiscard]] std::wstring ControlName(int index) const override { return ElementName(elements_[index]); }
+    [[nodiscard]] D2D1_RECT_F ControlRect(int index) const override { return elements_[index].rect; }
+    [[nodiscard]] int ControlAt(float x, float y) const override;
+    [[nodiscard]] bool IsControlEnabled(int index) const override { return IsEnabled(elements_[index]); }
+    [[nodiscard]] bool IsControlOnScreen(int index) const override
+    {
+        const Element& element = elements_[index];
+        return element.kind == ElementKind::RestoreAll ||
+            (element.rect.bottom > 0 && element.rect.top < ViewportHeight());
+    }
+    [[nodiscard]] bool CanPressControl(int index) const override
+    {
+        return elements_[index].kind != ElementKind::Grip;
+    }
+    void PressControl(int index) override { Invoke(elements_[index]); }
+    [[nodiscard]] int FocusIndex() const override;
+    void SetFocusIndex(int index, bool reveal) override;
+
+private:
     [[nodiscard]] std::wstring ElementName(const Element& element) const;
     [[nodiscard]] bool IsEnabled(const Element& element) const
     {
         return element.kind != ElementKind::RestoreAll || !rows_.empty();
     }
-    [[nodiscard]] bool IsOnScreen(const Element& element) const
-    {
-        return element.kind == ElementKind::RestoreAll ||
-            (element.rect.bottom > 0 && element.rect.top < ViewportHeight());
-    }
-    [[nodiscard]] RECT ScreenRect(const Element& element) const;
-    [[nodiscard]] int ElementAt(float x, float y) const;
-    void SetFocusIndex(int index, bool reveal);
     void Invoke(Element element);
-
-private:
-    [[nodiscard]] float Scale() const { return GetDpiForWindow(hwnd_) / 96.0f; }
-    [[nodiscard]] D2D1_SIZE_F ClientSize() const;
     [[nodiscard]] float ViewportHeight() const { return ClientSize().height - kFooterHeight; }
     [[nodiscard]] int PinnedCount() const;
     [[nodiscard]] float HiddenTop() const;
@@ -276,7 +195,6 @@ private:
     [[nodiscard]] float TargetY(size_t index) const;
     [[nodiscard]] Row* FindRow(HWND window);
 
-    void UpdateTheme();
     void Refresh();
     void Layout();
     void ScrollTo(float offset);
@@ -291,20 +209,11 @@ private:
     void OnMouseUp(float x, float y);
     bool OnKeyDown(WPARAM key);
 
-    void Paint();
-    void ReleaseSurface();
-    void Draw(D2D1_SIZE_F size);
+    void Draw(D2D1_SIZE_F size) override;
     void DrawRow(const Row& row);
-    void DrawButton(const Element& element, const wchar_t* glyph, const wchar_t* label);
-    void DrawString(
-        const std::wstring& text, IDWriteTextFormat* format, const D2D1_RECT_F& rect, const D2D1_COLOR_F& color);
-    void FillRounded(const D2D1_RECT_F& rect, float radius, const D2D1_COLOR_F& color);
-    void StrokeRounded(const D2D1_RECT_F& rect, float radius, const D2D1_COLOR_F& color, float width = 1);
+    void DrawElement(const Element& element, const wchar_t* glyph, const wchar_t* label);
 
-    HWND hwnd_;
     HWND owner_;
-    Palette palette_ = {};
-    bool backdrop_ = false;
 
     std::vector<Row> rows_; // Pinned ones first, topmost first.
     std::vector<Element> elements_;
@@ -323,332 +232,21 @@ private:
     float dragOffset_ = 0;
     float mouseX_ = 0;
     float mouseY_ = 0;
-
-    ComPtr<ID2D1Factory> d2d_;
-    ComPtr<IDWriteFactory> dwrite_;
-    ComPtr<ID2D1DCRenderTarget> target_;
-    ComPtr<ID2D1SolidColorBrush> brush_;
-    ComPtr<IDWriteTextFormat> titleFormat_;
-    ComPtr<IDWriteTextFormat> headingFormat_;
-    ComPtr<IDWriteTextFormat> bodyFormat_;
-    ComPtr<IDWriteTextFormat> buttonFormat_;
-    ComPtr<IDWriteTextFormat> captionFormat_;
-    ComPtr<IDWriteTextFormat> captionRightFormat_;
-    ComPtr<IDWriteTextFormat> glyphFormat_;
-    HDC surfaceDc_ = nullptr;
-    HBITMAP surface_ = nullptr;
-    HGDIOBJ oldSurface_ = nullptr;
-    SIZE surfaceSize_ = {};
 };
 
 std::unique_ptr<ManageWindow> g_manage;
 
-// Exposes the drawn controls to screen readers. Child ids are 1-based indexes
-// into ManageWindow::Elements().
-class ManageAccessible final : public IAccessible {
-public:
-    IFACEMETHODIMP QueryInterface(REFIID iid, void** object) override
-    {
-        if (iid == IID_IUnknown || iid == IID_IDispatch || iid == IID_IAccessible) {
-            *object = static_cast<IAccessible*>(this);
-            AddRef();
-            return S_OK;
-        }
-        *object = nullptr;
-        return E_NOINTERFACE;
-    }
-    IFACEMETHODIMP_(ULONG) AddRef() override { return InterlockedIncrement(&references_); }
-    IFACEMETHODIMP_(ULONG) Release() override
-    {
-        const ULONG count = InterlockedDecrement(&references_);
-        if (count == 0) {
-            delete this;
-        }
-        return count;
-    }
-
-    IFACEMETHODIMP GetTypeInfoCount(UINT* count) override
-    {
-        *count = 0;
-        return S_OK;
-    }
-    IFACEMETHODIMP GetTypeInfo(UINT, LCID, ITypeInfo**) override { return E_NOTIMPL; }
-    IFACEMETHODIMP GetIDsOfNames(REFIID, LPOLESTR*, UINT, LCID, DISPID*) override { return E_NOTIMPL; }
-    IFACEMETHODIMP Invoke(DISPID, REFIID, LCID, WORD, DISPPARAMS*, VARIANT*, EXCEPINFO*, UINT*) override
-    {
-        return E_NOTIMPL;
-    }
-
-    IFACEMETHODIMP get_accParent(IDispatch** parent) override
-    {
-        *parent = nullptr;
-        if (g_manage == nullptr) {
-            return RPC_E_DISCONNECTED;
-        }
-        return AccessibleObjectFromWindow(
-            g_manage->Handle(), static_cast<DWORD>(OBJID_WINDOW), IID_IDispatch, reinterpret_cast<void**>(parent));
-    }
-    IFACEMETHODIMP get_accChildCount(long* count) override
-    {
-        *count = g_manage != nullptr ? static_cast<long>(g_manage->Elements().size()) : 0;
-        return S_OK;
-    }
-    IFACEMETHODIMP get_accChild(VARIANT, IDispatch** child) override
-    {
-        *child = nullptr;
-        return S_FALSE; // The children are simple elements, reached through us.
-    }
-    IFACEMETHODIMP get_accName(VARIANT child, BSTR* name) override
-    {
-        *name = nullptr;
-        if (IsSelf(child)) {
-            *name = SysAllocString(L"Manage Windows");
-            return S_OK;
-        }
-        const Element* element = Find(child);
-        if (element == nullptr) {
-            return E_INVALIDARG;
-        }
-        *name = SysAllocString(g_manage->ElementName(*element).c_str());
-        return S_OK;
-    }
-    IFACEMETHODIMP get_accValue(VARIANT, BSTR* value) override { return Empty(value); }
-    IFACEMETHODIMP get_accDescription(VARIANT, BSTR* description) override { return Empty(description); }
-    IFACEMETHODIMP get_accRole(VARIANT child, VARIANT* role) override
-    {
-        role->vt = VT_I4;
-        role->lVal = IsSelf(child) ? ROLE_SYSTEM_CLIENT : ROLE_SYSTEM_PUSHBUTTON;
-        return S_OK;
-    }
-    IFACEMETHODIMP get_accState(VARIANT child, VARIANT* state) override
-    {
-        state->vt = VT_I4;
-        state->lVal = STATE_SYSTEM_FOCUSABLE;
-        const Element* element = Find(child);
-        if (element == nullptr) {
-            return IsSelf(child) ? S_OK : E_INVALIDARG;
-        }
-        if (!g_manage->IsEnabled(*element)) {
-            state->lVal = STATE_SYSTEM_UNAVAILABLE;
-        } else if (child.lVal == g_manage->FocusIndex() + 1 && GetFocus() == g_manage->Handle()) {
-            state->lVal |= STATE_SYSTEM_FOCUSED;
-        }
-        if (!g_manage->IsOnScreen(*element)) {
-            state->lVal |= STATE_SYSTEM_OFFSCREEN;
-        }
-        return S_OK;
-    }
-    IFACEMETHODIMP get_accHelp(VARIANT, BSTR* help) override { return Empty(help); }
-    IFACEMETHODIMP get_accHelpTopic(BSTR* file, VARIANT, long*) override { return Empty(file); }
-    IFACEMETHODIMP get_accKeyboardShortcut(VARIANT, BSTR* shortcut) override { return Empty(shortcut); }
-    IFACEMETHODIMP get_accFocus(VARIANT* child) override
-    {
-        child->vt = VT_EMPTY;
-        if (g_manage != nullptr && GetFocus() == g_manage->Handle()) {
-            child->vt = VT_I4;
-            child->lVal = g_manage->FocusIndex() + 1;
-        }
-        return S_OK;
-    }
-    IFACEMETHODIMP get_accSelection(VARIANT* children) override
-    {
-        children->vt = VT_EMPTY;
-        return S_OK;
-    }
-    IFACEMETHODIMP get_accDefaultAction(VARIANT child, BSTR* action) override
-    {
-        const Element* element = Find(child);
-        if (element == nullptr || element->kind == ElementKind::Grip) {
-            return Empty(action);
-        }
-        *action = SysAllocString(L"Press");
-        return S_OK;
-    }
-    IFACEMETHODIMP accSelect(long flags, VARIANT child) override
-    {
-        if (Find(child) == nullptr || (flags & SELFLAG_TAKEFOCUS) == 0) {
-            return E_INVALIDARG;
-        }
-        SetFocus(g_manage->Handle());
-        g_manage->SetFocusIndex(child.lVal - 1, true);
-        return S_OK;
-    }
-    IFACEMETHODIMP accLocation(long* left, long* top, long* width, long* height, VARIANT child) override
-    {
-        if (g_manage == nullptr) {
-            return RPC_E_DISCONNECTED;
-        }
-        RECT rect = {};
-        if (const Element* element = Find(child)) {
-            rect = g_manage->ScreenRect(*element);
-        } else {
-            GetClientRect(g_manage->Handle(), &rect);
-            MapWindowPoints(g_manage->Handle(), nullptr, reinterpret_cast<POINT*>(&rect), 2);
-        }
-        *left = rect.left;
-        *top = rect.top;
-        *width = rect.right - rect.left;
-        *height = rect.bottom - rect.top;
-        return S_OK;
-    }
-    IFACEMETHODIMP accNavigate(long direction, VARIANT start, VARIANT* end) override
-    {
-        end->vt = VT_EMPTY;
-        const long count = g_manage != nullptr ? static_cast<long>(g_manage->Elements().size()) : 0;
-        long target = 0;
-        if (IsSelf(start)) {
-            target = direction == NAVDIR_FIRSTCHILD ? 1 : direction == NAVDIR_LASTCHILD ? count : 0;
-        } else if (start.vt == VT_I4) {
-            target = direction == NAVDIR_NEXT ? start.lVal + 1 : direction == NAVDIR_PREVIOUS ? start.lVal - 1 : 0;
-        }
-        if (target < 1 || target > count) {
-            return S_FALSE;
-        }
-        end->vt = VT_I4;
-        end->lVal = target;
-        return S_OK;
-    }
-    IFACEMETHODIMP accHitTest(long x, long y, VARIANT* child) override
-    {
-        child->vt = VT_EMPTY;
-        if (g_manage == nullptr) {
-            return RPC_E_DISCONNECTED;
-        }
-        POINT point = {x, y};
-        ScreenToClient(g_manage->Handle(), &point);
-        RECT client = {};
-        GetClientRect(g_manage->Handle(), &client);
-        if (!PtInRect(&client, point)) {
-            return S_FALSE;
-        }
-        const float scale = GetDpiForWindow(g_manage->Handle()) / 96.0f;
-        child->vt = VT_I4;
-        child->lVal = g_manage->ElementAt(point.x / scale, point.y / scale) + 1;
-        return S_OK;
-    }
-    IFACEMETHODIMP accDoDefaultAction(VARIANT child) override
-    {
-        const Element* element = Find(child);
-        if (element == nullptr || element->kind == ElementKind::Grip || !g_manage->IsEnabled(*element)) {
-            return DISP_E_MEMBERNOTFOUND;
-        }
-        g_manage->Invoke(*element);
-        return S_OK;
-    }
-    IFACEMETHODIMP put_accName(VARIANT, BSTR) override { return DISP_E_MEMBERNOTFOUND; }
-    IFACEMETHODIMP put_accValue(VARIANT, BSTR) override { return DISP_E_MEMBERNOTFOUND; }
-
-private:
-    ~ManageAccessible() = default;
-
-    [[nodiscard]] static bool IsSelf(const VARIANT& child)
-    {
-        return child.vt == VT_I4 && child.lVal == CHILDID_SELF;
-    }
-    [[nodiscard]] static const Element* Find(const VARIANT& child)
-    {
-        if (g_manage == nullptr || child.vt != VT_I4 || child.lVal < 1 ||
-            child.lVal > static_cast<long>(g_manage->Elements().size())) {
-            return nullptr;
-        }
-        return &g_manage->Elements()[static_cast<size_t>(child.lVal) - 1];
-    }
-    static HRESULT Empty(BSTR* value)
-    {
-        *value = nullptr;
-        return S_FALSE;
-    }
-
-    LONG references_ = 1;
-};
-
 bool ManageWindow::Initialize()
 {
-    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d_.GetAddressOf())) ||
-        FAILED(DWriteCreateFactory(
-            DWRITE_FACTORY_TYPE_SHARED,
-            __uuidof(IDWriteFactory),
-            reinterpret_cast<IUnknown**>(dwrite_.GetAddressOf())))) {
+    if (!InitializeDrawing()) {
         return false;
     }
-
-    ComPtr<IDWriteFontCollection> fonts;
-    dwrite_->GetSystemFontCollection(&fonts);
-    const auto pickFont = [&fonts](const wchar_t* preferred, const wchar_t* fallback) {
-        UINT32 index = 0;
-        BOOL exists = FALSE;
-        const bool found =
-            fonts != nullptr && SUCCEEDED(fonts->FindFamilyName(preferred, &index, &exists)) && exists;
-        return found ? preferred : fallback;
-    };
-    const wchar_t* textFont = pickFont(L"Segoe UI Variable Text", L"Segoe UI");
-    const wchar_t* titleFont = pickFont(L"Segoe UI Variable Display", L"Segoe UI");
-    const wchar_t* glyphFont = pickFont(L"Segoe Fluent Icons", L"Segoe MDL2 Assets");
-
-    const auto makeFormat = [this](
-                                const wchar_t* font, float size, DWRITE_FONT_WEIGHT weight,
-                                DWRITE_TEXT_ALIGNMENT alignment, ComPtr<IDWriteTextFormat>& format) {
-        if (FAILED(dwrite_->CreateTextFormat(
-                font, nullptr, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"", &format))) {
-            return false;
-        }
-        format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-        format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        format->SetTextAlignment(alignment);
-        ComPtr<IDWriteInlineObject> ellipsis;
-        if (SUCCEEDED(dwrite_->CreateEllipsisTrimmingSign(format.Get(), &ellipsis))) {
-            const DWRITE_TRIMMING trimming = {DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
-            format->SetTrimming(&trimming, ellipsis.Get());
-        }
-        return true;
-    };
-    constexpr auto kNormal = DWRITE_FONT_WEIGHT_NORMAL;
-    constexpr auto kSemibold = DWRITE_FONT_WEIGHT_SEMI_BOLD;
-    constexpr auto kLeft = DWRITE_TEXT_ALIGNMENT_LEADING;
-    constexpr auto kCenter = DWRITE_TEXT_ALIGNMENT_CENTER;
-    if (!makeFormat(titleFont, 20, kSemibold, kLeft, titleFormat_) ||
-        !makeFormat(textFont, 14, kSemibold, kLeft, headingFormat_) ||
-        !makeFormat(textFont, 14, kNormal, kLeft, bodyFormat_) ||
-        !makeFormat(textFont, 14, kNormal, kCenter, buttonFormat_) ||
-        !makeFormat(textFont, 12, kNormal, kLeft, captionFormat_) ||
-        !makeFormat(textFont, 12, kNormal, DWRITE_TEXT_ALIGNMENT_TRAILING, captionRightFormat_) ||
-        !makeFormat(glyphFont, 14, kNormal, kCenter, glyphFormat_)) {
-        return false;
-    }
-
-    UpdateTheme();
     Refresh();
     if (!elements_.empty()) {
         focus_ = elements_.front();
     }
     SetTimer(hwnd_, kRefreshTimerId, kRefreshIntervalMs, nullptr);
     return true;
-}
-
-void ManageWindow::UpdateTheme()
-{
-    palette_ = MakePalette();
-    ApplyDarkTitleBar(hwnd_, IsSystemDarkModeEnabled());
-
-    // Mica needs Windows 11 22H2; anything older refuses the attribute and
-    // gets the solid background instead.
-    constexpr DWORD kSystemBackdropType = 38; // DWMWA_SYSTEMBACKDROP_TYPE
-    const int type = IsHighContrastEnabled() ? 1 /* none */ : 2 /* Mica */;
-    const bool accepted = SUCCEEDED(DwmSetWindowAttribute(hwnd_, kSystemBackdropType, &type, sizeof(type)));
-    backdrop_ = accepted && type == 2;
-    const MARGINS margins = backdrop_ ? MARGINS{-1, -1, -1, -1} : MARGINS{};
-    if (FAILED(DwmExtendFrameIntoClientArea(hwnd_, &margins))) {
-        backdrop_ = false;
-    }
-    InvalidateRect(hwnd_, nullptr, FALSE);
-}
-
-D2D1_SIZE_F ManageWindow::ClientSize() const
-{
-    RECT client = {};
-    GetClientRect(hwnd_, &client);
-    const float scale = Scale();
-    return D2D1::SizeF(client.right / scale, client.bottom / scale);
 }
 
 int ManageWindow::PinnedCount() const
@@ -775,7 +373,7 @@ void ManageWindow::Layout()
     } else {
         lastFocusIndex_ = static_cast<int>(focused - elements_.begin());
     }
-    hover_ = trackingMouse_ ? ElementAt(mouseX_, mouseY_) : -1;
+    hover_ = trackingMouse_ ? ControlAt(mouseX_, mouseY_) : -1;
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -805,19 +403,7 @@ std::wstring ManageWindow::ElementName(const Element& element) const
     }
 }
 
-RECT ManageWindow::ScreenRect(const Element& element) const
-{
-    const float scale = Scale();
-    RECT rect = {
-        std::lround(element.rect.left * scale),
-        std::lround(element.rect.top * scale),
-        std::lround(element.rect.right * scale),
-        std::lround(element.rect.bottom * scale)};
-    MapWindowPoints(hwnd_, nullptr, reinterpret_cast<POINT*>(&rect), 2);
-    return rect;
-}
-
-int ManageWindow::ElementAt(float x, float y) const
+int ManageWindow::ControlAt(float x, float y) const
 {
     const bool inFooter = y >= ViewportHeight();
     for (size_t i = 0; i < elements_.size(); ++i) {
@@ -993,7 +579,7 @@ void ManageWindow::OnMouseMove(float x, float y)
         UpdateDrag();
         return;
     }
-    const int hover = ElementAt(x, y);
+    const int hover = ControlAt(x, y);
     if (hover != hover_) {
         hover_ = hover;
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1005,7 +591,7 @@ void ManageWindow::OnMouseDown(float x, float y)
     mouseX_ = x;
     mouseY_ = y;
     showFocus_ = false;
-    int index = ElementAt(x, y);
+    int index = ControlAt(x, y);
 
     // A pinned row can be dragged by any part that isn't a button.
     const Row* row = nullptr;
@@ -1048,7 +634,7 @@ void ManageWindow::OnMouseUp(float x, float y)
         EndDrag(true);
     } else if (pressing_) {
         pressing_ = false;
-        const int index = ElementAt(x, y);
+        const int index = ControlAt(x, y);
         if (index >= 0 && SameElement(elements_[index], pressed_)) {
             Invoke(pressed_);
         }
@@ -1207,11 +793,7 @@ LRESULT ManageWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         return 0;
     case WM_GETOBJECT:
         if (static_cast<LONG>(lParam) == OBJID_CLIENT) {
-            auto* accessible = new ManageAccessible();
-            const LRESULT result =
-                LresultFromObject(IID_IAccessible, wParam, static_cast<IAccessible*>(accessible));
-            accessible->Release();
-            return result;
+            return GetAccessibleObject(wParam);
         }
         break;
     default:
@@ -1220,142 +802,14 @@ LRESULT ManageWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
     return DefWindowProcW(hwnd_, message, wParam, lParam);
 }
 
-void ManageWindow::ReleaseSurface()
+void ManageWindow::DrawElement(const Element& element, const wchar_t* glyph, const wchar_t* label)
 {
-    if (surfaceDc_ != nullptr) {
-        SelectObject(surfaceDc_, oldSurface_);
-        DeleteObject(surface_);
-        DeleteDC(surfaceDc_);
-        surfaceDc_ = nullptr;
-    }
-}
-
-// Draws off-screen and copies the result, alpha included, so that Mica shows
-// through wherever nothing opaque was drawn.
-void ManageWindow::Paint()
-{
-    PAINTSTRUCT paint = {};
-    HDC dc = BeginPaint(hwnd_, &paint);
-    RECT client = {};
-    GetClientRect(hwnd_, &client);
-    if (client.right <= 0 || client.bottom <= 0) {
-        EndPaint(hwnd_, &paint);
-        return;
-    }
-
-    if (surfaceDc_ == nullptr || surfaceSize_.cx != client.right || surfaceSize_.cy != client.bottom) {
-        ReleaseSurface();
-        BITMAPINFO info = {};
-        info.bmiHeader.biSize = sizeof(info.bmiHeader);
-        info.bmiHeader.biWidth = client.right;
-        info.bmiHeader.biHeight = -client.bottom;
-        info.bmiHeader.biPlanes = 1;
-        info.bmiHeader.biBitCount = 32;
-        info.bmiHeader.biCompression = BI_RGB;
-        void* bits = nullptr;
-        surface_ = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
-        if (surface_ == nullptr) {
-            EndPaint(hwnd_, &paint);
-            return;
-        }
-        surfaceDc_ = CreateCompatibleDC(dc);
-        oldSurface_ = SelectObject(surfaceDc_, surface_);
-        surfaceSize_ = {client.right, client.bottom};
-    }
-
-    if (target_ == nullptr) {
-        const D2D1_RENDER_TARGET_PROPERTIES properties = D2D1::RenderTargetProperties(
-            D2D1_RENDER_TARGET_TYPE_DEFAULT,
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-        if (SUCCEEDED(d2d_->CreateDCRenderTarget(&properties, &target_))) {
-            target_->CreateSolidColorBrush(Gray(0), &brush_);
-            // ClearType can't blend onto a transparent background.
-            target_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        }
-    }
-
-    if (target_ != nullptr && brush_ != nullptr && SUCCEEDED(target_->BindDC(surfaceDc_, &client))) {
-        const float dpi = static_cast<float>(GetDpiForWindow(hwnd_));
-        target_->SetDpi(dpi, dpi);
-        target_->BeginDraw();
-        Draw(ClientSize());
-        if (target_->EndDraw() == D2DERR_RECREATE_TARGET) {
-            brush_.Reset();
-            target_.Reset();
-            InvalidateRect(hwnd_, nullptr, FALSE);
-        }
-        GdiFlush();
-        BitBlt(dc, 0, 0, client.right, client.bottom, surfaceDc_, 0, 0, SRCCOPY);
-    }
-    EndPaint(hwnd_, &paint);
-}
-
-void ManageWindow::FillRounded(const D2D1_RECT_F& rect, float radius, const D2D1_COLOR_F& color)
-{
-    brush_->SetColor(color);
-    target_->FillRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), brush_.Get());
-}
-
-void ManageWindow::StrokeRounded(const D2D1_RECT_F& rect, float radius, const D2D1_COLOR_F& color, float width)
-{
-    const float inset = width / 2;
-    brush_->SetColor(color);
-    target_->DrawRoundedRectangle(
-        D2D1::RoundedRect(
-            {rect.left + inset, rect.top + inset, rect.right - inset, rect.bottom - inset}, radius, radius),
-        brush_.Get(),
-        width);
-}
-
-void ManageWindow::DrawString(
-    const std::wstring& text, IDWriteTextFormat* format, const D2D1_RECT_F& rect, const D2D1_COLOR_F& color)
-{
-    brush_->SetColor(color);
-    target_->DrawText(
-        text.c_str(),
-        static_cast<UINT32>(text.size()),
-        format,
-        rect,
-        brush_.Get(),
-        D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-}
-
-void ManageWindow::DrawButton(const Element& element, const wchar_t* glyph, const wchar_t* label)
-{
-    const bool primary = element.kind == ElementKind::RestoreAll;
-    const bool enabled = IsEnabled(element);
-    const bool hover = hover_ >= 0 && SameElement(elements_[hover_], element) && dragged_ == nullptr;
-    const bool pressed = pressing_ && SameElement(pressed_, element) && hover;
-    const D2D1_RECT_F& rect = element.rect;
-
-    D2D1_COLOR_F text = palette_.text;
-    if (primary && enabled) {
-        D2D1_COLOR_F fill = palette_.accent;
-        fill.a = pressed ? 0.8f : hover ? 0.9f : 1.0f;
-        FillRounded(rect, 4, fill);
-        text = palette_.accentText;
-    } else {
-        FillRounded(
-            rect,
-            4,
-            !enabled        ? palette_.buttonPressed
-                : pressed   ? palette_.buttonPressed
-                : hover     ? palette_.buttonHover
-                            : palette_.button);
-        StrokeRounded(rect, 4, palette_.buttonBorder);
-        if (!enabled) {
-            text = palette_.disabledText;
-        } else if (pressed) {
-            text = palette_.secondaryText;
-        }
-    }
-
-    if (glyph != nullptr) {
-        DrawString(glyph, glyphFormat_.Get(), {rect.left + 8, rect.top, rect.left + 28, rect.bottom}, text);
-        DrawString(label, bodyFormat_.Get(), {rect.left + 34, rect.top, rect.right, rect.bottom}, text);
-    } else {
-        DrawString(label, buttonFormat_.Get(), rect, text);
-    }
+    ButtonState state;
+    state.primary = element.kind == ElementKind::RestoreAll;
+    state.enabled = IsEnabled(element);
+    state.hover = hover_ >= 0 && SameElement(elements_[hover_], element) && dragged_ == nullptr;
+    state.pressed = pressing_ && SameElement(pressed_, element) && state.hover;
+    DrawButton(element.rect, glyph, label, state);
 }
 
 void ManageWindow::DrawRow(const Row& row)
@@ -1411,7 +865,7 @@ void ManageWindow::DrawRow(const Row& row)
             continue;
         }
         const bool show = element.kind == ElementKind::Show;
-        DrawButton(element, show ? kShowGlyph : kUnpinGlyph, show ? L"Show" : L"Unpin");
+        DrawElement(element, show ? kShowGlyph : kUnpinGlyph, show ? L"Show" : L"Unpin");
         textRight = std::min(textRight, element.rect.left - 12);
     }
 
@@ -1479,24 +933,17 @@ void ManageWindow::Draw(D2D1_SIZE_F size)
             {size.width - 8, 4 + offset, size.width - 5, 4 + offset + length}, 1.5f, palette_.secondaryText);
     }
 
-    const auto drawFocus = [this](const Element& element) {
-        const D2D1_RECT_F& rect = element.rect;
-        StrokeRounded({rect.left - 3, rect.top - 3, rect.right + 3, rect.bottom + 3}, 6, palette_.text, 2);
-    };
     const bool focusVisible = showFocus_ && GetFocus() == hwnd_ && dragged_ == nullptr;
     const Element& focused = elements_[lastFocusIndex_];
     if (focusVisible && focused.kind != ElementKind::RestoreAll) {
-        drawFocus(focused);
+        DrawFocus(focused.rect);
     }
     target_->PopAxisAlignedClip();
 
-    brush_->SetColor(palette_.footer);
-    target_->FillRectangle({0, viewport, size.width, size.height}, brush_.Get());
-    brush_->SetColor(palette_.cardBorder);
-    target_->FillRectangle({0, viewport, size.width, viewport + 1}, brush_.Get());
-    DrawButton(elements_.back(), nullptr, L"Restore all");
+    DrawFooter(size);
+    DrawElement(elements_.back(), nullptr, L"Restore all");
     if (focusVisible && focused.kind == ElementKind::RestoreAll) {
-        drawFocus(focused);
+        DrawFocus(focused.rect);
     }
 }
 
@@ -1521,50 +968,9 @@ void ShowManageWindow(HINSTANCE instance, HWND owner)
         return;
     }
 
-    WNDCLASSEXW windowClass = {};
-    windowClass.cbSize = sizeof(windowClass);
-    windowClass.lpfnWndProc = ManageWindowProc;
-    windowClass.hInstance = instance;
-    windowClass.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(IDI_APP_ICON));
-    windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    windowClass.lpszClassName = kClassName;
-    RegisterClassExW(&windowClass); // Fails harmlessly if already registered.
-
-    // Centered on the monitor the user is working on.
-    POINT cursor = {};
-    GetCursorPos(&cursor);
-    const HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO monitorInfo = {};
-    monitorInfo.cbSize = sizeof(monitorInfo);
-    GetMonitorInfoW(monitor, &monitorInfo);
-    UINT dpiX = USER_DEFAULT_SCREEN_DPI;
-    UINT dpiY = USER_DEFAULT_SCREEN_DPI;
-    GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &dpiX, &dpiY);
-
-    // A popup so that its owner counts as its parent, which keeps it out of its
-    // own list.
-    constexpr DWORD kStyle = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME;
-    constexpr DWORD kExStyle = WS_EX_TOPMOST;
-    const float scale = dpiX / 96.0f;
-    RECT rect = {0, 0, std::lround(kInitialWidth * scale), std::lround(kInitialHeight * scale)};
-    AdjustWindowRectExForDpi(&rect, kStyle, FALSE, kExStyle, dpiX);
-    const RECT& work = monitorInfo.rcWork;
-    const int width = std::min(rect.right - rect.left, work.right - work.left);
-    const int height = std::min(rect.bottom - rect.top, work.bottom - work.top);
-
-    HWND hwnd = CreateWindowExW(
-        kExStyle,
-        kClassName,
-        L"Manage Windows",
-        kStyle,
-        work.left + (work.right - work.left - width) / 2,
-        work.top + (work.bottom - work.top - height) / 2,
-        width,
-        height,
-        owner,
-        nullptr,
-        instance,
-        nullptr);
+    HWND hwnd = CreateCenteredWindow(
+        instance, owner, kClassName, ManageWindowProc, L"Manage Windows",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME, kInitialWidth, kInitialHeight);
     if (hwnd == nullptr) {
         return;
     }

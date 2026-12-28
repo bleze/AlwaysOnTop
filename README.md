@@ -77,6 +77,15 @@ Release.
 - Global hooks load a DLL into other processes; some security software may flag this behavior.
 - Pinned/hidden state isn't persisted anywhere; it lives only as long as the target window itself does. If you quit AlwaysOnTop.exe while a window is hidden, relaunch the app and use Manage Windows to restore it.
 
+## Donate
+
+If AlwaysOnTop saves you time or just makes juggling windows less painful, consider saying thanks or supporting continued development (**Donate** in the tray menu has QR codes):
+
+| Platform | Link | Fee |
+|----------|------|-----|
+| PayPal | [paypal.me/blezedk](https://paypal.me/blezedk) | ~3% |
+| ⚡ Lightning | `bleze@cake.cash` | ~0% |
+
 ## License
 
 MIT

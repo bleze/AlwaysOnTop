@@ -2,6 +2,7 @@
 #include "AlwaysOnTop/Shared.h"
 #include "AlwaysOnTop/Version.h"
 
+#include "DonateWindow.h"
 #include "Helper32.h"
 #include "ManageWindow.h"
 #include "ManagedWindows.h"
@@ -29,6 +30,7 @@ constexpr UINT kManageMenuId = 1002;
 constexpr UINT kCheckUpdatesMenuId = 1003;
 constexpr UINT kRestoreHiddenMenuId = 1005;
 constexpr UINT kRestartElevatedMenuId = 1006;
+constexpr UINT kDonateMenuId = 1007;
 constexpr UINT kMainTrayIconId = 1;
 // Per-hidden-window tray icons get ids from here up, so they never collide
 // with the main icon.
@@ -47,6 +49,7 @@ constexpr wchar_t kManageGlyph = 0xE7C4;
 constexpr wchar_t kElevateGlyph = 0xEA18;
 constexpr wchar_t kUpdateGlyph = 0xE895;
 constexpr wchar_t kAboutGlyph = 0xE946;
+constexpr wchar_t kDonateGlyph = 0xEB51;
 constexpr wchar_t kQuitGlyph = 0xE711;
 constexpr wchar_t kRestoreGlyph = 0xE923;
 // Posted to the About dialog so it reapplies its title font after the dialog
@@ -61,6 +64,7 @@ constexpr wchar_t kAboutMenuText[] = L"&About AlwaysOnTop...";
 constexpr wchar_t kManageMenuText[] = L"&Manage Windows...";
 constexpr wchar_t kCheckUpdatesMenuText[] = L"Check for &Updates";
 constexpr wchar_t kRestartElevatedMenuText[] = L"Restart as &Administrator";
+constexpr wchar_t kDonateMenuText[] = L"&Donate...";
 constexpr wchar_t kQuitMenuText[] = L"&Quit";
 constexpr UINT_PTR kUpdateCheckTimerId = 1;
 constexpr UINT kUpdateCheckIntervalMs = 24 * 60 * 60 * 1000;
@@ -867,6 +871,7 @@ void ShowTrayMenu()
             menu.AddItem(kRestartElevatedMenuId, kRestartElevatedMenuText, kElevateGlyph);
         }
         menu.AddItem(kCheckUpdatesMenuId, kCheckUpdatesMenuText, kUpdateGlyph);
+        menu.AddItem(kDonateMenuId, kDonateMenuText, kDonateGlyph);
         menu.AddItem(kAboutMenuId, kAboutMenuText, kAboutGlyph);
         menu.AddSeparator();
         menu.AddItem(kQuitMenuId, kQuitMenuText, kQuitGlyph);
@@ -962,6 +967,9 @@ LRESULT CALLBACK HostWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
             return 0;
         case kManageMenuId:
             ShowManageDialog();
+            return 0;
+        case kDonateMenuId:
+            ShowDonateWindow(g_instance, hwnd);
             return 0;
         case kCheckUpdatesMenuId:
             CheckForUpdatesAsync(hwnd, true);

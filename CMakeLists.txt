@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(AlwaysOnTop VERSION 0.8.0 LANGUAGES CXX)
+project(AlwaysOnTop VERSION 0.8.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -77,6 +77,10 @@ set_source_files_properties(${CMAKE_BINARY_DIR}/generated/Helper32.rc PROPERTIES
 add_executable(AlwaysOnTop WIN32
     src/host/main.cpp
     src/common/GlyphBitmap.cpp
+    src/host/DonateWindow.h
+    src/host/DonateWindow.cpp
+    src/host/DrawnWindow.h
+    src/host/DrawnWindow.cpp
     src/host/Helper32.h
     src/host/Helper32.cpp
     src/host/ManagedWindows.h
@@ -93,7 +97,7 @@ add_executable(AlwaysOnTop WIN32
 
 target_include_directories(AlwaysOnTop PRIVATE include resources ${CMAKE_BINARY_DIR}/generated)
 target_compile_definitions(AlwaysOnTop PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
-target_link_libraries(AlwaysOnTop PRIVATE user32 shell32 comctl32 dwmapi uxtheme shcore winhttp version d2d1 dwrite oleacc ole32 oleaut32 propsys)
+target_link_libraries(AlwaysOnTop PRIVATE user32 shell32 comctl32 dwmapi uxtheme shcore winhttp version d2d1 dwrite oleacc ole32 oleaut32 propsys windowscodecs)
 
 # The manifest is embedded manually via RT_MANIFEST in AlwaysOnTop.rc (for
 # Common Controls v6 + DPI awareness); disable the linker's own manifest
