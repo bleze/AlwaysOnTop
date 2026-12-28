@@ -39,6 +39,9 @@ Name: "autostart"; Description: "Start AlwaysOnTop automatically when Windows st
 [Files]
 Source: "..\build\Release\AlwaysOnTop.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\build\Release\AlwaysOnTopHook-{#MyAppVersion}.dll"; DestDir: "{app}"; Flags: ignoreversion
+; The exe writes these itself when missing, but can't in a protected folder.
+Source: "..\build\x86\bin\AlwaysOnTopHook32-{#MyAppVersion}.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\build\x86\bin\AlwaysOnTopHelper32-{#MyAppVersion}.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
@@ -47,6 +50,11 @@ Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "AlwaysOnTop"; ValueData: """{app}\{#MyAppExeName}"""; Flags: uninsdeletevalue; Tasks: autostart
 Root: HKCU; Subkey: "Software\AlwaysOnTop"; Flags: uninsdeletekey
+
+; Self-updates add files the installer doesn't know about.
+[UninstallDelete]
+Type: files; Name: "{app}\AlwaysOnTopHook*.dll"
+Type: files; Name: "{app}\AlwaysOnTopHelper32-*.exe"
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName} now"; Flags: nowait postinstall

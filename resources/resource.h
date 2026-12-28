@@ -11,3 +11,7 @@
 
 #define IDC_MESSAGE_ICON 2001
 #define IDC_MESSAGE_TEXT 2002
+
+// 32-bit files embedded in the exe (see Helper32.cpp).
+#define IDR_HELPER32 301
+#define IDR_HOOK_DLL32 302

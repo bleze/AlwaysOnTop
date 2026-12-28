@@ -2,6 +2,7 @@
 #include "AlwaysOnTop/Shared.h"
 #include "AlwaysOnTop/Version.h"
 
+#include "Helper32.h"
 #include "ManageWindow.h"
 #include "ManagedWindows.h"
 #include "Theme.h"
@@ -176,8 +177,15 @@ INT_PTR HandleDialogColor(HWND dialog, HDC hdc)
     return g_startHooks != nullptr && g_stopHooks != nullptr;
 }
 
-// Best-effort sweep of hook DLLs left behind by previous versions (including
-// the pre-versioned "AlwaysOnTopHook.dll"). Whichever ones are still mapped
+void StartHelper32OrLog()
+{
+    if (!StartHelper32(GetExecutableDirectory())) {
+        OutputDebugStringW(L"AlwaysOnTop: 32-bit helper unavailable, 32-bit apps won't get our menu items\n");
+    }
+}
+
+// Best-effort sweep of hook DLLs and 32-bit helpers left behind by previous
+// versions (including the pre-versioned "AlwaysOnTopHook.dll"). Whichever ones are still mapped
 // into some other process simply fail to delete here and get tried again
 // next launch - harmless either way.
 void CleanupStaleHookDlls()
@@ -187,26 +195,31 @@ void CleanupStaleHookDlls()
         return;
     }
 
-    const std::wstring pattern = directory + L"\\" + kHookDllPrefix + L"*.dll";
-    WIN32_FIND_DATAW findData = {};
-    HANDLE findHandle = FindFirstFileW(pattern.c_str(), &findData);
-    if (findHandle == INVALID_HANDLE_VALUE) {
-        return;
-    }
-
-    do {
-        if (wcscmp(findData.cFileName, kHookDllName) != 0) {
-            DeleteFileW((directory + L"\\" + findData.cFileName).c_str());
+    const std::wstring patterns[] = {
+        std::wstring(kHookDllPrefix) + L"*.dll", std::wstring(kHelper32Prefix) + L"*.exe"};
+    for (const std::wstring& pattern : patterns) {
+        WIN32_FIND_DATAW findData = {};
+        HANDLE findHandle = FindFirstFileW((directory + L"\\" + pattern).c_str(), &findData);
+        if (findHandle == INVALID_HANDLE_VALUE) {
+            continue;
         }
-    } while (FindNextFileW(findHandle, &findData));
 
-    FindClose(findHandle);
+        do {
+            if (wcscmp(findData.cFileName, kHookDllName) != 0 && !IsCurrentHelper32File(findData.cFileName)) {
+                DeleteFileW((directory + L"\\" + findData.cFileName).c_str());
+            }
+        } while (FindNextFileW(findHandle, &findData));
+
+        FindClose(findHandle);
+    }
 }
 
 // Full teardown: unhooks and restores every window this app had hidden, since
 // nothing else will get the chance to unhide them once we're gone for good.
 void UnloadHookModule()
 {
+    StopHelper32();
+
     if (g_stopHooks != nullptr) {
         g_stopHooks();
         g_stopHooks = nullptr;
@@ -228,6 +241,8 @@ void UnloadHookModule()
 // from an older build that predates it).
 void UnloadHookModuleForUpdate()
 {
+    StopHelper32();
+
     if (g_unhookOnly != nullptr) {
         g_unhookOnly();
         g_stopHooks = nullptr;
@@ -707,6 +722,7 @@ void ApplyStagedUpdate(
         // until the user notices and restarts it themselves.
         if (LoadHookModule()) {
             g_startHooks();
+            StartHelper32OrLog();
         }
 
         ShowBalloonNotification(
@@ -1118,6 +1134,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int)
         return 1;
     }
 
+    StartHelper32OrLog();
     CleanupStaleHookDlls();
 
     // The hook DLL posts from inside other processes, some possibly at a

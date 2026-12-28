@@ -24,6 +24,10 @@
         wcscmp(className, L"TaskManagerWindow") == 0;
 }
 
+// Files for 32-bit apps, each followed by the version and its extension.
+constexpr const wchar_t* kHookDll32Prefix = L"AlwaysOnTopHook32-";
+constexpr const wchar_t* kHelper32Prefix = L"AlwaysOnTopHelper32-";
+
 // Custom system-menu command ids. Must stay below 0xF000 (that range is reserved
 // for Windows' own SC_* system commands) and keep their low 4 bits zero, since
 // WM_SYSCOMMAND handling masks wParam with 0xFFF0 before comparing.

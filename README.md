@@ -27,7 +27,8 @@ Both follow the Windows light/dark setting.
 ## How it works
 
 - `AlwaysOnTop.exe` runs in the notification area and loads `AlwaysOnTopHook.dll`.
-- The hook DLL installs global `WH_SHELL`, `WH_CALLWNDPROC`, and `WH_GETMESSAGE` hooks.
+- The hook DLL installs global `WH_SHELL`, `WH_CALLWNDPROCRET`, `WH_GETMESSAGE`, and `WH_CBT` hooks.
+- Windows only loads a hook DLL into apps of the same bitness, so for 32-bit apps `AlwaysOnTop.exe` also starts a small 32-bit helper that installs a 32-bit build of the same DLL. Both files are embedded in the exe, which writes them next to itself.
 - When a window's system menu opens, **Always on Top**, **Hide Window**, and **Hide in Tray** items are injected.
 - Selecting **Always on Top** toggles `HWND_TOPMOST` via `SetWindowPos`.
 - Selecting **Hide Window** calls `ShowWindow(SW_HIDE)` and tags the window so it shows up in the Manage Windows dialog.
@@ -48,10 +49,10 @@ Output:
 
 ```
 build/Release/AlwaysOnTop.exe
-build/Release/AlwaysOnTopHook.dll
+build/Release/AlwaysOnTopHook-<version>.dll
 ```
 
-Both files must stay in the same directory.
+Both files must stay in the same directory. The build also needs the 32-bit (x86) C++ tools, which come with Visual Studio's C++ workload, for the embedded 32-bit files.
 
 ## Releases
 
@@ -72,7 +73,7 @@ Release.
 
 - Elevated windows (Run as administrator) require AlwaysOnTop to run elevated as well. Use **Restart as Administrator** in the tray menu to relaunch it elevated; hidden windows carry over.
 - Task Manager has its own **Settings → Window management → Always on top** option, which can't be kept in sync from outside, so AlwaysOnTop doesn't offer **Always on Top** for Task Manager (Hide Window and Hide in Tray still work). Use that setting instead.
-- Some modern apps (UWP, custom chrome) may not expose a standard system menu.
+- Some apps that draw their own title bar may not show a standard system menu when you right-click it.
 - Global hooks load a DLL into other processes; some security software may flag this behavior.
 - Pinned/hidden state isn't persisted anywhere; it lives only as long as the target window itself does. If you quit AlwaysOnTop.exe while a window is hidden, relaunch the app and use Manage Windows to restore it.
 

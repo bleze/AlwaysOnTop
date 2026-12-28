@@ -10,6 +10,7 @@ HINSTANCE g_instance = nullptr;
 HHOOK g_shellHook = nullptr;
 HHOOK g_getMessageHook = nullptr;
 HHOOK g_callWndProcRetHook = nullptr;
+HHOOK g_cbtHook = nullptr;
 
 [[nodiscard]] HWND ResolveRootWindow(HWND hwnd)
 {
@@ -324,6 +325,71 @@ void RefreshSystemMenu(HWND hwnd, HMENU menu)
     EnsureAlwaysOnTopMenu(hwnd);
 }
 
+// The window around a Store app (Clock, Calculator, ...), which belongs to
+// ApplicationFrameHost.exe rather than to the app itself.
+[[nodiscard]] bool IsStoreAppFrame(HWND hwnd)
+{
+    wchar_t className[32] = {};
+    return GetClassNameW(hwnd, className, static_cast<int>(std::size(className))) != 0 &&
+        wcscmp(className, L"ApplicationFrameWindow") == 0;
+}
+
+BOOL CALLBACK PrepareStoreAppFrameProc(HWND hwnd, LPARAM)
+{
+    if (IsStoreAppFrame(hwnd)) {
+        EnsureAlwaysOnTopMenu(hwnd);
+    }
+    return TRUE;
+}
+
+// Hooks can be called outside the process they concern when its bitness
+// differs from ours. The other build of this DLL handles those windows.
+[[nodiscard]] bool IsOnCurrentThread(HWND hwnd)
+{
+    return GetWindowThreadProcessId(hwnd, nullptr) == GetCurrentThreadId();
+}
+
+// Returns false if the command isn't one of ours.
+bool HandleSystemCommand(HWND hwnd, WPARAM wParam)
+{
+    switch (wParam & 0xFFF0) {
+    case kAlwaysOnTopCommandId: {
+        ToggleAlwaysOnTop(hwnd);
+        HMENU menu = GetSystemMenu(hwnd, FALSE);
+        if (menu != nullptr) {
+            UpdateMenuCheckState(hwnd, menu);
+        }
+        return true;
+    }
+    case kHideWindowCommandId:
+        HideWindow(hwnd, false);
+        return true;
+    case kHideInTrayCommandId:
+        HideWindow(hwnd, true);
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Store app frames open their system menu without any WM_INITMENUPOPUP, so for
+// those we add our items when the menu's own window is created, which is before
+// it's measured. That window has no owner yet, hence going by thread.
+LRESULT CALLBACK CbtHookProc(int code, WPARAM wParam, LPARAM lParam)
+{
+    if (code == HCBT_CREATEWND) {
+        const HWND hwnd = reinterpret_cast<HWND>(wParam);
+        wchar_t className[16] = {};
+        if (IsOnCurrentThread(hwnd) &&
+            GetClassNameW(hwnd, className, static_cast<int>(std::size(className))) != 0 &&
+            wcscmp(className, L"#32768") == 0) {
+            EnumThreadWindows(GetCurrentThreadId(), PrepareStoreAppFrameProc, 0);
+        }
+    }
+
+    return CallNextHookEx(g_cbtHook, code, wParam, lParam);
+}
+
 LRESULT CALLBACK ShellHookProc(int code, WPARAM wParam, LPARAM lParam)
 {
     if (code >= 0) {
@@ -361,10 +427,16 @@ LRESULT CALLBACK CallWndProcRetHookProc(int code, WPARAM wParam, LPARAM lParam)
         // that's accurate regardless of how the host triggered the popup, and
         // it also means we re-fix on every open rather than only once at
         // window creation, so we keep catching up with any later rebuild.
-        if (callInfo != nullptr && callInfo->message == WM_INITMENUPOPUP) {
+        if (callInfo != nullptr && callInfo->message == WM_INITMENUPOPUP && IsOnCurrentThread(callInfo->hwnd)) {
             RefreshSystemMenu(
                 callInfo->hwnd,
                 reinterpret_cast<HMENU>(callInfo->wParam));
+        } else if (
+            // Store app frames send the chosen command instead of posting it,
+            // so GetMessageHookProc never sees it.
+            callInfo != nullptr && callInfo->message == WM_SYSCOMMAND && IsOnCurrentThread(callInfo->hwnd) &&
+            IsStoreAppFrame(callInfo->hwnd)) {
+            HandleSystemCommand(callInfo->hwnd, callInfo->wParam);
         }
     }
 
@@ -379,24 +451,8 @@ LRESULT CALLBACK GetMessageHookProc(int code, WPARAM wParam, LPARAM lParam)
             return CallNextHookEx(g_getMessageHook, code, wParam, lParam);
         }
 
-        HWND hwnd = ResolveRootWindow(message->hwnd);
-        if (message->message == WM_SYSCOMMAND &&
-            (message->wParam & 0xFFF0) == kAlwaysOnTopCommandId) {
-            ToggleAlwaysOnTop(hwnd);
-
-            HMENU menu = GetSystemMenu(hwnd, FALSE);
-            if (menu != nullptr) {
-                UpdateMenuCheckState(hwnd, menu);
-            }
-
-            message->message = WM_NULL;
-        } else if (message->message == WM_SYSCOMMAND &&
-                   (message->wParam & 0xFFF0) == kHideWindowCommandId) {
-            HideWindow(hwnd, false);
-            message->message = WM_NULL;
-        } else if (message->message == WM_SYSCOMMAND &&
-                   (message->wParam & 0xFFF0) == kHideInTrayCommandId) {
-            HideWindow(hwnd, true);
+        if (message->message == WM_SYSCOMMAND && IsOnCurrentThread(message->hwnd) &&
+            HandleSystemCommand(ResolveRootWindow(message->hwnd), message->wParam)) {
             message->message = WM_NULL;
         }
     }
@@ -452,6 +508,10 @@ extern "C" __declspec(dllexport) bool Aot_Start()
         g_getMessageHook = SetWindowsHookExW(WH_GETMESSAGE, GetMessageHookProc, g_instance, 0);
     }
 
+    if (g_cbtHook == nullptr) {
+        g_cbtHook = SetWindowsHookExW(WH_CBT, CbtHookProc, g_instance, 0);
+    }
+
     // Deliberately not populated eagerly here (or on window creation): for
     // Chromium hosts, doing so before the user has ever opened the menu
     // races their own lazy-built dynamic content (e.g. Brave's "Reopen closed
@@ -460,10 +520,12 @@ extern "C" __declspec(dllexport) bool Aot_Start()
     // own boundary, leaving nothing where the host's own content later
     // expects one already there. EnsureAlwaysOnTopMenu only ever runs from
     // WM_INITMENUPOPUP (see RefreshSystemMenu), by which point the host has
-    // always finished building whatever it's going to build for this open.
+    // always finished building whatever it's going to build for this open, or
+    // for Store app frames from CbtHookProc.
     return g_shellHook != nullptr &&
            g_callWndProcRetHook != nullptr &&
-           g_getMessageHook != nullptr;
+           g_getMessageHook != nullptr &&
+           g_cbtHook != nullptr;
 }
 
 extern "C" __declspec(dllexport) void Aot_Unhook()
@@ -481,6 +543,11 @@ extern "C" __declspec(dllexport) void Aot_Unhook()
     if (g_getMessageHook != nullptr) {
         UnhookWindowsHookEx(g_getMessageHook);
         g_getMessageHook = nullptr;
+    }
+
+    if (g_cbtHook != nullptr) {
+        UnhookWindowsHookEx(g_cbtHook);
+        g_cbtHook = nullptr;
     }
 }
 
