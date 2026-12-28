@@ -7,21 +7,15 @@
 
 #include <cwctype>
 #include <memory>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
 
 constexpr wchar_t kUserAgent[] = L"AlwaysOnTop-Updater/1.0";
-constexpr wchar_t kApiHost[] = L"api.github.com";
-constexpr wchar_t kApiPath[] = L"/repos/bleze/AlwaysOnTop/releases/latest";
-constexpr wchar_t kAssetHost[] = L"github.com";
+constexpr wchar_t kGitHubHost[] = L"github.com";
 constexpr wchar_t kRepoPath[] = L"bleze/AlwaysOnTop";
-
-struct HttpResponse
-{
-    bool ok = false;
-    std::string body;
-};
 
 [[nodiscard]] HINTERNET OpenSession()
 {
@@ -33,7 +27,7 @@ struct HttpResponse
         0);
 }
 
-[[nodiscard]] HINTERNET OpenGetRequest(HINTERNET connection, const std::wstring& path)
+[[nodiscard]] HINTERNET OpenRequest(HINTERNET connection, const wchar_t* method, const std::wstring& path)
 {
     if (connection == nullptr) {
         return nullptr;
@@ -41,7 +35,7 @@ struct HttpResponse
 
     return WinHttpOpenRequest(
         connection,
-        L"GET",
+        method,
         path.c_str(),
         nullptr,
         WINHTTP_NO_REFERER,
@@ -49,19 +43,20 @@ struct HttpResponse
         WINHTTP_FLAG_SECURE);
 }
 
-[[nodiscard]] bool SendAndReceive(HINTERNET request)
+// Follows redirects. Returns the final HTTP status, or 0 if there was no response.
+[[nodiscard]] DWORD SendAndReceive(HINTERNET request)
 {
     if (request == nullptr) {
-        return false;
+        return 0;
     }
 
     if (!WinHttpSendRequest(
             request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
-        return false;
+        return 0;
     }
 
     if (!WinHttpReceiveResponse(request, nullptr)) {
-        return false;
+        return 0;
     }
 
     DWORD statusCode = 0;
@@ -74,30 +69,38 @@ struct HttpResponse
         &statusSize,
         WINHTTP_NO_HEADER_INDEX);
 
-    return statusCode == 200;
+    return statusCode;
 }
 
-[[nodiscard]] HttpResponse HttpGet(const std::wstring& host, const std::wstring& path)
+struct LatestRelease
 {
-    HttpResponse response;
+    DWORD status = 0; // HTTP status, or 0 if there was no response.
+    std::wstring tag; // Empty if there's no release.
+};
+
+// The page of the latest release redirects to ".../releases/tag/<tag>". Unlike
+// GitHub's API, that has no hourly limit shared by everyone behind the same IP
+// address.
+[[nodiscard]] LatestRelease GetLatestRelease()
+{
+    LatestRelease release;
 
     HINTERNET session = OpenSession();
     HINTERNET connection = session != nullptr
-        ? WinHttpConnect(session, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0)
+        ? WinHttpConnect(session, kGitHubHost, INTERNET_DEFAULT_HTTPS_PORT, 0)
         : nullptr;
-    HINTERNET request = OpenGetRequest(connection, path);
+    HINTERNET request = OpenRequest(connection, L"HEAD", L"/" + std::wstring(kRepoPath) + L"/releases/latest");
 
-    if (SendAndReceive(request)) {
-        DWORD available = 0;
-        while (WinHttpQueryDataAvailable(request, &available) && available > 0) {
-            std::vector<char> buffer(available);
-            DWORD read = 0;
-            if (!WinHttpReadData(request, buffer.data(), available, &read)) {
-                break;
-            }
-            response.body.append(buffer.data(), read);
+    release.status = SendAndReceive(request);
+    wchar_t url[1024] = {};
+    DWORD urlSize = sizeof(url);
+    if (release.status == 200 && WinHttpQueryOption(request, WINHTTP_OPTION_URL, url, &urlSize)) {
+        constexpr std::wstring_view kTagPath = L"/releases/tag/";
+        const std::wstring finalUrl = url;
+        const auto tagPath = finalUrl.find(kTagPath);
+        if (tagPath != std::wstring::npos) {
+            release.tag = finalUrl.substr(tagPath + kTagPath.size());
         }
-        response.ok = true;
     }
 
     if (request != nullptr) {
@@ -110,7 +113,7 @@ struct HttpResponse
         WinHttpCloseHandle(session);
     }
 
-    return response;
+    return release;
 }
 
 [[nodiscard]] bool DownloadToFile(
@@ -122,10 +125,10 @@ struct HttpResponse
     HINTERNET connection = session != nullptr
         ? WinHttpConnect(session, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0)
         : nullptr;
-    HINTERNET request = OpenGetRequest(connection, path);
+    HINTERNET request = OpenRequest(connection, L"GET", path);
 
     bool ok = false;
-    if (SendAndReceive(request)) {
+    if (SendAndReceive(request) == 200) {
         HANDLE file = CreateFileW(
             destPath.c_str(),
             GENERIC_WRITE,
@@ -170,24 +173,6 @@ struct HttpResponse
     }
 
     return ok;
-}
-
-[[nodiscard]] std::wstring ExtractJsonString(const std::string& json, const char* key)
-{
-    const std::string needle = std::string("\"") + key + "\":\"";
-    const auto start = json.find(needle);
-    if (start == std::string::npos) {
-        return {};
-    }
-
-    const auto valueStart = start + needle.size();
-    const auto valueEnd = json.find('"', valueStart);
-    if (valueEnd == std::string::npos) {
-        return {};
-    }
-
-    const std::string value = json.substr(valueStart, valueEnd - valueStart);
-    return std::wstring(value.begin(), value.end());
 }
 
 struct ParsedVersion
@@ -284,15 +269,18 @@ DWORD WINAPI UpdateThreadProc(LPVOID param)
     auto result = std::make_unique<UpdateResult>();
     result->manual = args->manual;
 
-    const HttpResponse response = HttpGet(kApiHost, kApiPath);
-    if (!response.ok) {
+    const LatestRelease release = GetLatestRelease();
+    if (release.status != 200) {
         result->hasError = true;
-        result->message = L"Couldn't reach GitHub to check for updates.";
+        result->message = release.status == 0
+            ? L"Couldn't reach GitHub to check for updates."
+            : L"GitHub couldn't check for updates right now (error " + std::to_wstring(release.status) +
+                L"). Try again later.";
         PostResult(args->notifyWindow, std::move(result));
         return 0;
     }
 
-    const std::wstring tag = ExtractJsonString(response.body, "tag_name");
+    const std::wstring& tag = release.tag;
 
     ParsedVersion latest;
     ParsedVersion current;
@@ -320,9 +308,9 @@ DWORD WINAPI UpdateThreadProc(LPVOID param)
     const std::wstring stagedExePath = std::wstring(tempDir) + L"AlwaysOnTop-update.exe";
     const std::wstring stagedDllPath = std::wstring(tempDir) + L"AlwaysOnTopHook-update.dll";
 
-    const bool exeOk = DownloadToFile(kAssetHost, exeDownloadPath, stagedExePath) &&
+    const bool exeOk = DownloadToFile(kGitHubHost, exeDownloadPath, stagedExePath) &&
         LooksLikeExecutable(stagedExePath);
-    const bool dllOk = exeOk && DownloadToFile(kAssetHost, dllDownloadPath, stagedDllPath) &&
+    const bool dllOk = exeOk && DownloadToFile(kGitHubHost, dllDownloadPath, stagedDllPath) &&
         LooksLikeExecutable(stagedDllPath);
 
     if (!exeOk || !dllOk) {
