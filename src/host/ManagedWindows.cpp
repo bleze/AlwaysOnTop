@@ -2,6 +2,17 @@
 
 #include "AlwaysOnTop/Shared.h"
 
+#include <objbase.h>
+
+#include <initguid.h>
+
+#include <dwmapi.h>
+#include <propkey.h>
+#include <propsys.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <wrl/client.h>
+
 #include <algorithm>
 
 namespace {
@@ -31,7 +42,8 @@ BOOL CALLBACK CollectManagedWindowsProc(HWND hwnd, LPARAM lParam)
         return TRUE;
     }
 
-    if (!IsPinned(hwnd) || !IsWindowVisible(hwnd) || GetSystemMenu(hwnd, FALSE) == nullptr) {
+    if (!IsPinned(hwnd) || !IsWindowVisible(hwnd) ||
+        (GetSystemMenu(hwnd, FALSE) == nullptr && GetPropW(hwnd, kPinnedProp) == nullptr)) {
         return TRUE;
     }
 
@@ -69,6 +81,67 @@ std::vector<HWND> CollectManagedWindows()
     std::vector<HWND> windows;
     EnumWindows(CollectManagedWindowsProc, reinterpret_cast<LPARAM>(&windows));
     return windows;
+}
+
+bool IsOpenWindow(HWND hwnd)
+{
+    if (!IsWindowVisible(hwnd) || GetAncestor(hwnd, GA_ROOT) != hwnd || GetWindow(hwnd, GW_OWNER) != nullptr ||
+        (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0 ||
+        GetWindowTextLengthW(hwnd) == 0 || IsExcludedWindowClass(hwnd) || IsTaskManagerWindow(hwnd)) {
+        return false;
+    }
+    DWORD processId = 0;
+    GetWindowThreadProcessId(hwnd, &processId);
+    // Suspended Store apps and windows on other desktops are visible but cloaked.
+    DWORD cloaked = 0;
+    DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+    return processId != GetCurrentProcessId() && cloaked == 0;
+}
+
+std::vector<HWND> CollectOpenWindows()
+{
+    std::vector<HWND> windows;
+    EnumWindows(
+        [](HWND hwnd, LPARAM lParam) -> BOOL {
+            if (IsOpenWindow(hwnd) && !IsPinned(hwnd) && !IsHidden(hwnd)) {
+                reinterpret_cast<std::vector<HWND>*>(lParam)->push_back(hwnd);
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&windows));
+    return windows;
+}
+
+std::wstring GetStoreAppId(HWND hwnd)
+{
+    wchar_t className[64] = {};
+    GetClassNameW(hwnd, className, static_cast<int>(std::size(className)));
+    if (wcscmp(className, L"ApplicationFrameWindow") != 0) {
+        return {};
+    }
+
+    Microsoft::WRL::ComPtr<IPropertyStore> store;
+    PROPVARIANT id;
+    PropVariantInit(&id);
+    std::wstring result;
+    if (SUCCEEDED(SHGetPropertyStoreForWindow(hwnd, IID_PPV_ARGS(&store))) &&
+        SUCCEEDED(store->GetValue(PKEY_AppUserModel_ID, &id)) && id.vt == VT_LPWSTR) {
+        result = id.pwszVal;
+    }
+    PropVariantClear(&id);
+    return result;
+}
+
+std::wstring GetWindowAppKey(HWND hwnd)
+{
+    const std::wstring storeApp = GetStoreAppId(hwnd);
+    if (!storeApp.empty()) {
+        return storeApp;
+    }
+    const std::wstring path = GetWindowProcessPath(hwnd);
+    const std::wstring name = path.substr(path.find_last_of(L'\\') + 1);
+    // One we couldn't identify must not stand for all of them.
+    return _wcsicmp(name.c_str(), L"ApplicationFrameHost.exe") == 0 ? std::wstring() : name;
 }
 
 std::wstring GetWindowProcessPath(HWND hwnd)
@@ -148,16 +221,112 @@ std::wstring GetProcessDisplayName(const std::wstring& processPath)
     return name;
 }
 
-void UnpinWindow(HWND hwnd)
+bool PinWindow(HWND hwnd)
 {
-    SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    // SetWindowPos waits for the window's own thread.
+    if (IsHungAppWindow(hwnd) ||
+        !SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)) {
+        return false;
+    }
+    SetPropW(hwnd, kPinnedProp, reinterpret_cast<HANDLE>(1));
+    return true;
+}
+
+bool UnpinWindow(HWND hwnd)
+{
+    if (IsHungAppWindow(hwnd) ||
+        !SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)) {
+        return false;
+    }
+    RemovePropW(hwnd, kPinnedProp);
+    SetOpacity(hwnd, 100);
+    return true;
+}
+
+bool HideManagedWindow(HWND hwnd, HideKind kind)
+{
+    if (IsHungAppWindow(hwnd) || !SetPropW(hwnd, kHiddenProp, reinterpret_cast<HANDLE>(1))) {
+        return false;
+    }
+    SetPropW(hwnd, kind == HideKind::Tray ? kHiddenInTrayProp : kBossHiddenProp, reinterpret_cast<HANDLE>(1));
+    ShowWindow(hwnd, SW_HIDE);
+    return true;
+}
+
+// The property holds what it takes to undo this: the opacity in the low byte,
+// whether the window was layered already, and its original alpha.
+constexpr UINT_PTR kWasLayered = 0x100;
+
+int GetOpacity(HWND hwnd)
+{
+    const auto state = reinterpret_cast<UINT_PTR>(GetPropW(hwnd, kOpacityProp));
+    return state != 0 ? static_cast<int>(state & 0xFF) : 100;
+}
+
+bool SetOpacity(HWND hwnd, int percent)
+{
+    auto state = reinterpret_cast<UINT_PTR>(GetPropW(hwnd, kOpacityProp));
+    if (state == 0 && percent >= 100) {
+        return true;
+    }
+    if (IsHungAppWindow(hwnd)) {
+        return false;
+    }
+
+    const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    COLORREF colorKey = 0;
+    BYTE alpha = 255;
+    DWORD flags = 0;
+    if ((style & WS_EX_LAYERED) != 0 && !GetLayeredWindowAttributes(hwnd, &colorKey, &alpha, &flags)) {
+        return false; // The app does its own transparency, which we can't add to.
+    }
+    if (state == 0) {
+        const BYTE original = (flags & LWA_ALPHA) != 0 ? alpha : 255;
+        state = (style & WS_EX_LAYERED) != 0 ? kWasLayered | static_cast<UINT_PTR>(original) << 16 : 0;
+    }
+
+    if (percent >= 100) {
+        if ((state & kWasLayered) != 0) {
+            SetLayeredWindowAttributes(hwnd, colorKey, static_cast<BYTE>(state >> 16), flags | LWA_ALPHA);
+        } else {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & ~static_cast<LONG_PTR>(WS_EX_LAYERED));
+            RedrawWindow(hwnd, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+        }
+        RemovePropW(hwnd, kOpacityProp);
+        return true;
+    }
+
+    if ((style & WS_EX_LAYERED) == 0) {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED);
+    }
+    if (!SetLayeredWindowAttributes(hwnd, colorKey, static_cast<BYTE>(percent * 255 / 100), flags | LWA_ALPHA)) {
+        return false;
+    }
+    state = (state & ~static_cast<UINT_PTR>(0xFF)) | static_cast<UINT_PTR>(percent);
+    return SetPropW(hwnd, kOpacityProp, reinterpret_cast<HANDLE>(state)) != FALSE;
 }
 
 void UnhideWindow(HWND hwnd)
 {
-    ShowWindow(hwnd, SW_SHOW);
+    const bool byBossKey = GetPropW(hwnd, kBossHiddenProp) != nullptr;
+    ShowWindow(hwnd, byBossKey ? SW_SHOWNA : SW_SHOW);
     RemovePropW(hwnd, kHiddenProp);
     RemovePropW(hwnd, kHiddenInTrayProp);
+    RemovePropW(hwnd, kBossHiddenProp);
+    if (byBossKey) {
+        // It hid the window's dialogs as well.
+        EnumWindows(
+            [](HWND window, LPARAM owner) -> BOOL {
+                if (GetPropW(window, kBossHiddenProp) != nullptr &&
+                    GetAncestor(window, GA_ROOTOWNER) == reinterpret_cast<HWND>(owner)) {
+                    ShowWindow(window, SW_SHOWNA);
+                    RemovePropW(window, kHiddenProp);
+                    RemovePropW(window, kBossHiddenProp);
+                }
+                return TRUE;
+            },
+            reinterpret_cast<LPARAM>(hwnd));
+    }
 }
 
 bool MovePinnedWindow(HWND hwnd, int steps)

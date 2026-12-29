@@ -114,6 +114,38 @@ private:
     SIZE surfaceSize_ = {};
 };
 
+// A drawn window with a few buttons in fixed places, and no other input. Its
+// size is fixed too.
+class ButtonWindow : public DrawnWindow {
+public:
+    using DrawnWindow::DrawnWindow;
+
+    LRESULT HandleMessage(UINT message, WPARAM wParam, LPARAM lParam);
+
+    [[nodiscard]] int ControlAt(float x, float y) const override;
+    [[nodiscard]] int FocusIndex() const override { return focus_; }
+    void SetFocusIndex(int index, bool reveal) override;
+
+protected:
+    // Returns false for keys it has no use for.
+    virtual bool OnKeyDown(WPARAM key, LPARAM lParam);
+    virtual void OnScaleChanged() {}
+    virtual void OnTimer(WPARAM) {}
+    virtual void OnFocusLost() {}
+    [[nodiscard]] ButtonState StateOf(int index) const;
+    void DrawFocusedControl();
+
+    int focus_ = 0;
+
+private:
+    void SetHover(int hover);
+
+    bool showFocus_ = false;
+    int hover_ = -1;
+    int pressed_ = -1;
+    bool trackingMouse_ = false;
+};
+
 // Creates a hidden topmost window with the given client size, centered on the
 // monitor the user is working on. Use WS_POPUP, so that its owner counts as its
 // parent, which keeps it out of the Manage Windows list.

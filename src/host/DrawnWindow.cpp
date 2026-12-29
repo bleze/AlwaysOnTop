@@ -8,6 +8,7 @@
 #include <dwmapi.h>
 #include <oleacc.h>
 #include <shellscalingapi.h>
+#include <windowsx.h>
 
 #include <algorithm>
 #include <cmath>
@@ -557,6 +558,165 @@ void DrawnWindow::DrawFooter(D2D1_SIZE_F size)
     target_->FillRectangle({0, top, size.width, size.height}, brush_.Get());
     brush_->SetColor(palette_.cardBorder);
     target_->FillRectangle({0, top, size.width, top + 1}, brush_.Get());
+}
+
+int ButtonWindow::ControlAt(float x, float y) const
+{
+    for (int i = 0; i < ControlCount(); ++i) {
+        if (Contains(ControlRect(i), x, y)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+void ButtonWindow::SetFocusIndex(int index, bool)
+{
+    focus_ = index;
+    NotifyWinEvent(EVENT_OBJECT_FOCUS, hwnd_, OBJID_CLIENT, index + 1);
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void ButtonWindow::SetHover(int hover)
+{
+    if (hover != hover_) {
+        hover_ = hover;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+ButtonState ButtonWindow::StateOf(int index) const
+{
+    ButtonState state;
+    state.hover = hover_ == index && (pressed_ < 0 || pressed_ == index);
+    state.pressed = state.hover && pressed_ == index;
+    return state;
+}
+
+void ButtonWindow::DrawFocusedControl()
+{
+    if (showFocus_ && GetFocus() == hwnd_) {
+        DrawFocus(ControlRect(focus_));
+    }
+}
+
+bool ButtonWindow::OnKeyDown(WPARAM key, LPARAM)
+{
+    int step = 1;
+    switch (key) {
+    case VK_ESCAPE:
+        PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+        return true;
+    case VK_SPACE:
+    case VK_RETURN:
+        PressControl(focus_);
+        return true;
+    case VK_TAB:
+        step = GetKeyState(VK_SHIFT) < 0 ? -1 : 1;
+        break;
+    case VK_LEFT:
+    case VK_UP:
+        step = -1;
+        break;
+    case VK_RIGHT:
+    case VK_DOWN:
+        break;
+    default:
+        return false;
+    }
+    showFocus_ = true;
+    SetFocusIndex((focus_ + step + ControlCount()) % ControlCount(), true);
+    return true;
+}
+
+LRESULT ButtonWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
+{
+    const float x = GET_X_LPARAM(lParam) / Scale();
+    const float y = GET_Y_LPARAM(lParam) / Scale();
+
+    switch (message) {
+    case WM_PAINT:
+        Paint();
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_DPICHANGED: {
+        const auto* rect = reinterpret_cast<const RECT*>(lParam);
+        SetWindowPos(
+            hwnd_, nullptr, rect->left, rect->top, rect->right - rect->left, rect->bottom - rect->top,
+            SWP_NOZORDER | SWP_NOACTIVATE);
+        OnScaleChanged();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return 0;
+    }
+    case WM_SETTINGCHANGE:
+    case WM_SYSCOLORCHANGE:
+    case WM_THEMECHANGED:
+    case WM_DWMCOLORIZATIONCOLORCHANGED:
+        UpdateTheme();
+        break;
+    case WM_TIMER:
+        OnTimer(wParam);
+        return 0;
+    case WM_MOUSEMOVE:
+        if (!trackingMouse_) {
+            TRACKMOUSEEVENT track = {sizeof(track), TME_LEAVE, hwnd_, 0};
+            trackingMouse_ = TrackMouseEvent(&track) != FALSE;
+        }
+        SetHover(ControlAt(x, y));
+        return 0;
+    case WM_MOUSELEAVE:
+        trackingMouse_ = false;
+        SetHover(-1);
+        return 0;
+    case WM_LBUTTONDOWN: {
+        const int control = ControlAt(x, y);
+        if (control >= 0) {
+            showFocus_ = false;
+            pressed_ = control;
+            SetHover(control);
+            SetCapture(hwnd_);
+            SetFocusIndex(control, false);
+        }
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        const int pressed = pressed_;
+        if (pressed >= 0) {
+            ReleaseCapture(); // Resets pressed_.
+            if (ControlAt(x, y) == pressed) {
+                PressControl(pressed);
+            }
+        }
+        return 0;
+    }
+    case WM_CAPTURECHANGED:
+        pressed_ = -1;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return 0;
+    case WM_KEYDOWN:
+    case WM_SYSKEYDOWN:
+        if (OnKeyDown(wParam, lParam)) {
+            return 0;
+        }
+        break;
+    case WM_SETFOCUS:
+        NotifyWinEvent(EVENT_OBJECT_FOCUS, hwnd_, OBJID_CLIENT, focus_ + 1);
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return 0;
+    case WM_KILLFOCUS:
+        OnFocusLost();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return 0;
+    case WM_GETOBJECT:
+        if (static_cast<LONG>(lParam) == OBJID_CLIENT) {
+            return GetAccessibleObject(wParam);
+        }
+        break;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd_, message, wParam, lParam);
 }
 
 HWND CreateCenteredWindow(

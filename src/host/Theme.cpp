@@ -16,12 +16,7 @@ namespace {
 [[nodiscard]] FARPROC GetThemeExport(WORD ordinal)
 {
     static const HMODULE module = []() -> HMODULE {
-        using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
-        const auto getVersion = reinterpret_cast<RtlGetVersionFn>(
-            GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion"));
-        OSVERSIONINFOW version = {};
-        version.dwOSVersionInfoSize = sizeof(version);
-        if (getVersion == nullptr || getVersion(&version) != 0 || version.dwBuildNumber < 17763) {
+        if (GetWindowsBuild() < 17763) {
             return nullptr;
         }
         return LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -30,6 +25,16 @@ namespace {
 }
 
 } // namespace
+
+DWORD GetWindowsBuild()
+{
+    using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+    const auto getVersion =
+        reinterpret_cast<RtlGetVersionFn>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion"));
+    OSVERSIONINFOW version = {};
+    version.dwOSVersionInfoSize = sizeof(version);
+    return getVersion != nullptr && getVersion(&version) == 0 ? version.dwBuildNumber : 0;
+}
 
 bool IsHighContrastEnabled()
 {

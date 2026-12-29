@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(AlwaysOnTop VERSION 0.8.2 LANGUAGES CXX)
+project(AlwaysOnTop VERSION 0.9.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -83,14 +83,22 @@ add_executable(AlwaysOnTop WIN32
     src/host/DrawnWindow.cpp
     src/host/Helper32.h
     src/host/Helper32.cpp
+    src/host/Hotkeys.h
+    src/host/Hotkeys.cpp
     src/host/ManagedWindows.h
     src/host/ManagedWindows.cpp
     src/host/ManageWindow.h
     src/host/ManageWindow.cpp
+    src/host/Settings.h
+    src/host/Settings.cpp
+    src/host/SettingsWindow.h
+    src/host/SettingsWindow.cpp
     src/host/Theme.h
     src/host/Theme.cpp
     src/host/Updater.h
     src/host/Updater.cpp
+    src/host/WindowRules.h
+    src/host/WindowRules.cpp
     resources/AlwaysOnTop.rc
     ${CMAKE_BINARY_DIR}/generated/Helper32.rc
 )

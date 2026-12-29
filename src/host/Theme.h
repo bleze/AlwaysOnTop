@@ -5,6 +5,9 @@
 constexpr COLORREF kDarkBackground = RGB(32, 32, 32);
 constexpr COLORREF kDarkText = RGB(240, 240, 240);
 
+// The real one, regardless of compatibility settings. 0 if unknown.
+[[nodiscard]] DWORD GetWindowsBuild();
+
 [[nodiscard]] bool IsHighContrastEnabled();
 
 // The system's app theme setting. Always false in high contrast, which brings

@@ -4,16 +4,15 @@
 
 #include "AlwaysOnTop/Shared.h"
 #include "DrawnWindow.h"
+#include "Hotkeys.h"
 #include "ManagedWindows.h"
+#include "Settings.h"
+#include "WindowRules.h"
 
 #include <windowsx.h>
 
-#include <initguid.h>
-
 #include <d2d1.h>
 #include <oleacc.h>
-#include <propkey.h>
-#include <propsys.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <wrl/client.h>
@@ -38,17 +37,30 @@ constexpr UINT kAnimationIntervalMs = 15;
 // Shared by Segoe Fluent Icons (Windows 11) and Segoe MDL2 Assets (Windows 10).
 constexpr wchar_t kShowGlyph[] = L"\xE890";
 constexpr wchar_t kUnpinGlyph[] = L"\xE77A";
+constexpr wchar_t kPinGlyph[] = L"\xE718";
+constexpr wchar_t kMoreGlyph[] = L"\xE712";
+
+// Posted to ourselves to open the menu of the window in wParam, as whoever
+// pressed the button may be a screen reader waiting for that to finish.
+constexpr UINT kShowMoreMessage = WM_APP + 1;
+
+constexpr UINT kAutoPinMenuId = 1;
+constexpr UINT kBossMenuId = 2;
+constexpr UINT kOpacityMenuId = 1000; // Plus the percentage.
+constexpr int kOpacities[] = {100, 90, 75, 50, 30};
 
 // Everything below is in device-independent pixels.
 constexpr float kInitialWidth = 540;
 constexpr float kInitialHeight = 560;
-constexpr float kMinWidth = 440;
+constexpr float kMinWidth = 480;
 constexpr float kMinHeight = 300;
 constexpr float kPinnedTop = 44;
 constexpr float kRowHeight = 60;
 constexpr float kRowStep = 64;
 constexpr float kEmptyHeight = 60;
 constexpr float kButtonWidth = 86;
+constexpr float kMoreWidth = 32;
+constexpr float kSectionGap = 48; // Room for a heading.
 constexpr float kIconSize = 28;
 
 // Premultiplied BGRA, top row first.
@@ -62,14 +74,18 @@ struct Row {
     HWND window = nullptr;
     std::wstring title;
     std::wstring app;
+    std::wstring appKey;
     bool pinned = false;
     bool hidden = false;
     bool inTray = false;
+    bool autoPin = false;
+    bool boss = false;
+    int opacity = 100;
     std::shared_ptr<const IconPixels> icon;
     float y = 0; // Current top, which slides towards its place in the list.
 };
 
-enum class ElementKind { Grip, Show, Unpin, RestoreAll };
+enum class ElementKind { Grip, Show, Unpin, Pin, More, RestoreAll };
 
 // Something that can be clicked, focused and read out.
 struct Element {
@@ -113,26 +129,14 @@ struct Element {
     return lines != 0 ? icon : nullptr;
 }
 
-// Store apps all live in a window belonging to ApplicationFrameHost.exe, so
-// their name and icon have to come from the app's own shell entry.
+// Store apps have their name and icon in their own shell entry.
 [[nodiscard]] ComPtr<IShellItem> GetStoreAppItem(HWND hwnd)
 {
-    wchar_t className[64] = {};
-    GetClassNameW(hwnd, className, static_cast<int>(std::size(className)));
-    if (wcscmp(className, L"ApplicationFrameWindow") != 0) {
-        return nullptr;
-    }
-
-    ComPtr<IPropertyStore> store;
-    PROPVARIANT id;
-    PropVariantInit(&id);
     ComPtr<IShellItem> item;
-    if (SUCCEEDED(SHGetPropertyStoreForWindow(hwnd, IID_PPV_ARGS(&store))) &&
-        SUCCEEDED(store->GetValue(PKEY_AppUserModel_ID, &id)) && id.vt == VT_LPWSTR) {
-        const std::wstring path = std::wstring(L"shell:AppsFolder\\") + id.pwszVal;
-        SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item));
+    const std::wstring id = GetStoreAppId(hwnd);
+    if (!id.empty()) {
+        SHCreateItemFromParsingName((L"shell:AppsFolder\\" + id).c_str(), nullptr, IID_PPV_ARGS(&item));
     }
-    PropVariantClear(&id);
     return item;
 }
 
@@ -185,12 +189,16 @@ private:
     [[nodiscard]] std::wstring ElementName(const Element& element) const;
     [[nodiscard]] bool IsEnabled(const Element& element) const
     {
-        return element.kind != ElementKind::RestoreAll || !rows_.empty();
+        return element.kind != ElementKind::RestoreAll || PinnedCount() + HiddenCount() > 0;
     }
     void Invoke(Element element);
+    void ShowMoreMenu(HWND window);
+    void NotifyOwner();
     [[nodiscard]] float ViewportHeight() const { return ClientSize().height - kFooterHeight; }
     [[nodiscard]] int PinnedCount() const;
+    [[nodiscard]] int HiddenCount() const; // Not counting pinned ones.
     [[nodiscard]] float HiddenTop() const;
+    [[nodiscard]] float OpenTop() const;
     [[nodiscard]] float ContentHeight() const;
     [[nodiscard]] float TargetY(size_t index) const;
     [[nodiscard]] Row* FindRow(HWND window);
@@ -215,7 +223,7 @@ private:
 
     HWND owner_;
 
-    std::vector<Row> rows_; // Pinned ones first, topmost first.
+    std::vector<Row> rows_; // Pinned ones, topmost first, then hidden ones, then all others.
     std::vector<Element> elements_;
     Element focus_ = {ElementKind::RestoreAll, nullptr, {}};
     int lastFocusIndex_ = 0;
@@ -258,20 +266,34 @@ float ManageWindow::HiddenTop() const
 {
     const int pinned = PinnedCount();
     const float pinnedHeight = pinned == 0 ? kEmptyHeight : pinned * kRowStep - (kRowStep - kRowHeight);
-    return kPinnedTop + pinnedHeight + 48;
+    return kPinnedTop + pinnedHeight + kSectionGap;
+}
+
+int ManageWindow::HiddenCount() const
+{
+    return static_cast<int>(
+        std::count_if(rows_.begin(), rows_.end(), [](const Row& row) { return !row.pinned && row.hidden; }));
+}
+
+float ManageWindow::OpenTop() const
+{
+    const int hidden = HiddenCount();
+    return hidden == 0 ? HiddenTop() : HiddenTop() + hidden * kRowStep - (kRowStep - kRowHeight) + kSectionGap;
 }
 
 float ManageWindow::ContentHeight() const
 {
-    const int pinned = PinnedCount();
-    const int hidden = static_cast<int>(rows_.size()) - pinned;
-    return hidden == 0 ? HiddenTop() - 48 + 16 : HiddenTop() + hidden * kRowStep + 12;
+    const int open = static_cast<int>(rows_.size()) - PinnedCount() - HiddenCount();
+    return open == 0 ? OpenTop() - kSectionGap + 16 : OpenTop() + open * kRowStep + 12;
 }
 
 float ManageWindow::TargetY(size_t index) const
 {
     const size_t pinned = static_cast<size_t>(PinnedCount());
-    return index < pinned ? kPinnedTop + index * kRowStep : HiddenTop() + (index - pinned) * kRowStep;
+    const size_t managed = pinned + static_cast<size_t>(HiddenCount());
+    return index < pinned  ? kPinnedTop + index * kRowStep
+        : index < managed ? HiddenTop() + (index - pinned) * kRowStep
+                          : OpenTop() + (index - managed) * kRowStep;
 }
 
 Row* ManageWindow::FindRow(HWND window)
@@ -289,7 +311,11 @@ void ManageWindow::Refresh()
 
     std::vector<Row> rows;
     bool changed = false;
-    for (HWND window : CollectManagedWindows()) {
+    std::vector<HWND> windows = CollectManagedWindows();
+    const std::vector<HWND> open = CollectOpenWindows();
+    windows.insert(windows.end(), open.begin(), open.end());
+    const Settings& settings = GetSettings();
+    for (HWND window : windows) {
         const Row* known = FindRow(window);
         Row row = known != nullptr ? *known : Row{};
         row.window = window;
@@ -299,15 +325,29 @@ void ManageWindow::Refresh()
         row.pinned = IsPinned(window);
         row.hidden = IsHidden(window);
         row.inTray = IsHiddenInTray(window);
+        row.opacity = GetOpacity(window);
         if (known == nullptr) {
+            row.appKey = GetWindowAppKey(window);
             LoadAppDetails(row, static_cast<int>(std::ceil(kIconSize * Scale())));
             row.y = -1;
         }
+        row.autoPin = ContainsApp(settings.autoPinApps, row.appKey);
+        row.boss = ContainsApp(settings.bossApps, row.appKey);
         changed = changed || known == nullptr || known->title != row.title || known->pinned != row.pinned ||
-            known->hidden != row.hidden || known->inTray != row.inTray;
+            known->hidden != row.hidden || known->inTray != row.inTray || known->autoPin != row.autoPin ||
+            known->boss != row.boss || known->opacity != row.opacity;
         rows.push_back(std::move(row));
     }
-    std::stable_partition(rows.begin(), rows.end(), [](const Row& row) { return row.pinned; });
+    // The z-order of the others changes with every window the user switches to,
+    // so those keep the place they have, with new ones at the end.
+    const auto rank = [this](const Row& row) {
+        if (row.pinned || row.hidden) {
+            return row.pinned ? -2 : -1;
+        }
+        const Row* known = FindRow(row.window);
+        return known != nullptr ? static_cast<int>(known - rows_.data()) : static_cast<int>(rows_.size());
+    };
+    std::stable_sort(rows.begin(), rows.end(), [&rank](const Row& a, const Row& b) { return rank(a) < rank(b); });
 
     changed = changed || rows.size() != rows_.size() ||
         !std::equal(rows.begin(), rows.end(), rows_.begin(), [](const Row& a, const Row& b) {
@@ -339,11 +379,12 @@ void ManageWindow::Layout()
         const float top = row.y - scroll_;
         float right = size.width - kMargin - 12;
         const float buttonTop = top + (kRowHeight - kButtonHeight) / 2;
-        const auto nextButton = [&right, buttonTop] {
-            const D2D1_RECT_F rect = {right - kButtonWidth, buttonTop, right, buttonTop + kButtonHeight};
-            right -= kButtonWidth + 8;
+        const auto nextButton = [&right, buttonTop](float width = kButtonWidth) {
+            const D2D1_RECT_F rect = {right - width, buttonTop, right, buttonTop + kButtonHeight};
+            right -= width + 8;
             return rect;
         };
+        const D2D1_RECT_F more = nextButton(kMoreWidth);
         if (row.pinned) {
             const D2D1_RECT_F unpin = nextButton();
             elements_.push_back({ElementKind::Grip, row.window, {kMargin + 6, top + 8, kMargin + 34, top + 52}});
@@ -352,8 +393,9 @@ void ManageWindow::Layout()
             }
             elements_.push_back({ElementKind::Unpin, row.window, unpin});
         } else {
-            elements_.push_back({ElementKind::Show, row.window, nextButton()});
+            elements_.push_back({row.hidden ? ElementKind::Show : ElementKind::Pin, row.window, nextButton()});
         }
+        elements_.push_back({ElementKind::More, row.window, more});
     }
     const float footerTop = viewport + (kFooterHeight - kButtonHeight) / 2;
     elements_.push_back(
@@ -397,6 +439,10 @@ std::wstring ManageWindow::ElementName(const Element& element) const
         return L"Show " + row->title;
     case ElementKind::Unpin:
         return L"Unpin " + row->title;
+    case ElementKind::Pin:
+        return L"Pin " + row->title;
+    case ElementKind::More:
+        return L"More options for " + row->title;
     default:
         return row->title + (row->hidden ? L", hidden, " : L", ") + std::to_wstring(row - rows_.begin() + 1) +
             L" of " + std::to_wstring(PinnedCount()) + L" on top. Press up or down arrow to move.";
@@ -443,11 +489,10 @@ void ManageWindow::Invoke(Element element)
         return;
     }
 
-    bool unhid = false;
-    const auto show = [&unhid](HWND window) {
+    bool refused = false;
+    const auto show = [](HWND window) {
         if (IsHidden(window)) {
             UnhideWindow(window);
-            unhid = true;
         }
     };
 
@@ -456,12 +501,18 @@ void ManageWindow::Invoke(Element element)
         show(element.window);
         break;
     case ElementKind::Unpin:
-        UnpinWindow(element.window);
+        refused = !UnpinWindow(element.window);
         break;
+    case ElementKind::Pin:
+        refused = !PinWindow(element.window);
+        break;
+    case ElementKind::More:
+        PostMessageW(hwnd_, kShowMoreMessage, reinterpret_cast<WPARAM>(element.window), 0);
+        return;
     case ElementKind::RestoreAll:
         for (const Row& row : rows_) {
             if (row.pinned) {
-                UnpinWindow(row.window);
+                refused = !UnpinWindow(row.window) || refused;
             }
             show(row.window);
         }
@@ -470,10 +521,74 @@ void ManageWindow::Invoke(Element element)
         return;
     }
 
-    if (unhid) {
-        // Drops the tray icons of windows that no longer need one.
-        PostMessageW(owner_, RegisterWindowMessageW(kHiddenStateChangedMessageName), 0, 0);
+    if (refused) {
+        PostMessageW(owner_, kWindowRefusedMessage, 0, 0);
     }
+    NotifyOwner();
+    Refresh();
+}
+
+// Lets it update tray icons and outlines.
+void ManageWindow::NotifyOwner()
+{
+    PostMessageW(owner_, RegisterWindowMessageW(kHiddenStateChangedMessageName), 0, 0);
+}
+
+void ManageWindow::ShowMoreMenu(HWND window)
+{
+    const Row* row = FindRow(window);
+    const auto element = std::find_if(elements_.begin(), elements_.end(), [window](const Element& e) {
+        return e.kind == ElementKind::More && e.window == window;
+    });
+    if (row == nullptr || element == elements_.end()) {
+        return;
+    }
+
+    HMENU menu = CreatePopupMenu();
+    const std::wstring app = row->appKey;
+    const bool autoPin = row->autoPin;
+    const UINT appFlags = app.empty() || IsTaskManagerWindow(window) ? MF_GRAYED : MF_ENABLED;
+    AppendMenuW(menu, appFlags | (autoPin ? MF_CHECKED : 0), kAutoPinMenuId, L"&Always pin this app");
+    const std::wstring hotkey = FormatHotkey(GetSettings().hotkeys[kHotkeyBoss]);
+    const std::wstring bossText = L"Hide with the &boss key" + (hotkey.empty() ? L"" : L"\t" + hotkey);
+    AppendMenuW(menu, appFlags | (row->boss ? MF_CHECKED : 0), kBossMenuId, bossText.c_str());
+    if (row->pinned && !row->hidden) {
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        for (const int opacity : kOpacities) {
+            const std::wstring text = opacity == 100 ? L"&Solid" : std::to_wstring(opacity) + L"% opacity";
+            AppendMenuW(menu, MF_STRING, kOpacityMenuId + opacity, text.c_str());
+        }
+        CheckMenuRadioItem(
+            menu, kOpacityMenuId, kOpacityMenuId + 100, kOpacityMenuId + row->opacity, MF_BYCOMMAND);
+    }
+
+    const float scale = Scale();
+    POINT corner = {std::lround(element->rect.right * scale), std::lround(element->rect.bottom * scale)};
+    ClientToScreen(hwnd_, &corner);
+    const HWND hwnd = hwnd_;
+    const UINT command = static_cast<UINT>(TrackPopupMenu(
+        menu, TPM_RIGHTALIGN | TPM_RETURNCMD | TPM_NONOTIFY, corner.x, corner.y, 0, hwnd, nullptr));
+    DestroyMenu(menu);
+    if (command == 0 || !IsWindow(hwnd)) {
+        return; // In the latter case, this object is gone too.
+    }
+
+    Settings& settings = GetSettings();
+    if (command == kAutoPinMenuId) {
+        ToggleApp(settings.autoPinApps, app);
+        SaveSettings();
+        if (autoPin) {
+            ApplyAutoPin();
+        } else {
+            PinAppWindows(app);
+        }
+    } else if (command == kBossMenuId) {
+        ToggleApp(settings.bossApps, app);
+        SaveSettings();
+    } else if (!SetOpacity(window, static_cast<int>(command - kOpacityMenuId))) {
+        MessageBeep(MB_ICONWARNING);
+    }
+    NotifyOwner();
     Refresh();
 }
 
@@ -752,6 +867,9 @@ LRESULT ManageWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
     case WM_MOUSEMOVE:
         OnMouseMove(x, y);
         return 0;
+    case kShowMoreMessage:
+        ShowMoreMenu(reinterpret_cast<HWND>(wParam));
+        return 0;
     case WM_MOUSELEAVE:
         trackingMouse_ = false;
         hover_ = -1;
@@ -864,16 +982,39 @@ void ManageWindow::DrawRow(const Row& row)
         if (element.window != row.window || element.kind == ElementKind::Grip) {
             continue;
         }
-        const bool show = element.kind == ElementKind::Show;
-        DrawElement(element, show ? kShowGlyph : kUnpinGlyph, show ? L"Show" : L"Unpin");
+        switch (element.kind) {
+        case ElementKind::Show:
+            DrawElement(element, kShowGlyph, L"Show");
+            break;
+        case ElementKind::Pin:
+            DrawElement(element, kPinGlyph, L"Pin");
+            break;
+        case ElementKind::More:
+            DrawElement(element, kMoreGlyph, nullptr);
+            break;
+        default:
+            DrawElement(element, kUnpinGlyph, L"Unpin");
+            break;
+        }
         textRight = std::min(textRight, element.rect.left - 12);
     }
 
     const float textLeft = left + kIconSize + 12;
     std::wstring detail = row.app;
+    const auto addDetail = [&detail](const std::wstring& text) {
+        detail += (detail.empty() ? L"" : L" \x00B7 ") + text;
+    };
     if (row.hidden) {
-        detail += detail.empty() ? L"" : L" \x00B7 ";
-        detail += row.inTray ? L"Hidden in tray" : L"Hidden";
+        addDetail(row.inTray ? L"Hidden in tray" : L"Hidden");
+    }
+    if (row.opacity != 100) {
+        addDetail(std::to_wstring(row.opacity) + L"%");
+    }
+    if (row.autoPin) {
+        addDetail(L"Always pinned");
+    }
+    if (row.boss) {
+        addDetail(L"Boss key");
     }
     DrawString(
         row.title.empty() ? L"(no title)" : row.title,
@@ -905,14 +1046,20 @@ void ManageWindow::Draw(D2D1_SIZE_F size)
         FillRounded(card, 6, palette_.card);
         StrokeRounded(card, 6, palette_.cardBorder);
         DrawString(
-            L"Nothing is pinned. Right-click a title bar to pin a window.",
+            L"Nothing is pinned. Pin a window here or from its title bar menu.",
             bodyFormat_.Get(),
             {card.left + 16, card.top, card.right - 16, card.bottom},
             palette_.secondaryText);
     }
-    if (PinnedCount() < static_cast<int>(rows_.size())) {
-        const float headingTop = HiddenTop() - 28 - scroll_;
-        DrawString(L"Hidden", headingFormat_.Get(), {kMargin, headingTop, right, headingTop + 20}, palette_.text);
+    const auto drawHeading = [this, right](const wchar_t* text, float sectionTop) {
+        const float headingTop = sectionTop - 28 - scroll_;
+        DrawString(text, headingFormat_.Get(), {kMargin, headingTop, right, headingTop + 20}, palette_.text);
+    };
+    if (HiddenCount() > 0) {
+        drawHeading(L"Hidden", HiddenTop());
+    }
+    if (PinnedCount() + HiddenCount() < static_cast<int>(rows_.size())) {
+        drawHeading(L"Open windows", OpenTop());
     }
 
     for (const Row& row : rows_) {

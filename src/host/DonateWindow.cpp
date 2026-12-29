@@ -6,10 +6,8 @@
 #include "resource.h"
 
 #include <commctrl.h>
-#include <oleacc.h>
 #include <shellapi.h>
 #include <wincodec.h>
-#include <windowsx.h>
 
 #include <cmath>
 #include <cstring>
@@ -126,27 +124,27 @@ constexpr ControlInfo kControls[kControlCount] = {
     return pixels;
 }
 
-class DonateWindow final : public DrawnWindow {
+class DonateWindow final : public ButtonWindow {
 public:
-    using DrawnWindow::DrawnWindow;
+    explicit DonateWindow(HWND hwnd) : ButtonWindow(hwnd) { focus_ = kClose; }
 
     [[nodiscard]] bool Initialize();
-    LRESULT HandleMessage(UINT message, WPARAM wParam, LPARAM lParam);
 
     [[nodiscard]] int ControlCount() const override { return kControlCount; }
     [[nodiscard]] std::wstring ControlName(int index) const override { return kControls[index].name; }
     [[nodiscard]] D2D1_RECT_F ControlRect(int index) const override { return kControls[index].rect; }
-    [[nodiscard]] int ControlAt(float x, float y) const override;
     void PressControl(int index) override;
-    [[nodiscard]] int FocusIndex() const override { return focus_; }
-    void SetFocusIndex(int index, bool reveal) override;
 
 private:
     void Copy(int control, const wchar_t* text);
     void LoadQrCodes();
     void UpdateTooltips();
-    void SetHover(int hover);
-    bool OnKeyDown(WPARAM key);
+    void OnScaleChanged() override
+    {
+        LoadQrCodes();
+        UpdateTooltips();
+    }
+    void OnTimer(WPARAM timer) override;
 
     void Draw(D2D1_SIZE_F size) override;
     void DrawColumn(float left, const wchar_t* title, const std::vector<BYTE>& qr, const wchar_t* address);
@@ -155,12 +153,7 @@ private:
     UINT qrPixels_ = 0;
     std::vector<BYTE> payPalQr_;
     std::vector<BYTE> lightningQr_;
-    int focus_ = kClose;
-    bool showFocus_ = false;
-    int hover_ = -1;
-    int pressed_ = -1;
     int copied_ = -1; // The copy button that shows a checkmark for now.
-    bool trackingMouse_ = false;
 };
 
 std::unique_ptr<DonateWindow> g_donate;
@@ -207,16 +200,6 @@ void DonateWindow::UpdateTooltips()
     }
 }
 
-int DonateWindow::ControlAt(float x, float y) const
-{
-    for (int i = 0; i < kControlCount; ++i) {
-        if (Contains(kControls[i].rect, x, y)) {
-            return i;
-        }
-    }
-    return -1;
-}
-
 void DonateWindow::Copy(int control, const wchar_t* text)
 {
     if (!CopyText(hwnd_, text)) {
@@ -226,6 +209,15 @@ void DonateWindow::Copy(int control, const wchar_t* text)
     copied_ = control;
     SetTimer(hwnd_, kCopiedTimerId, kCopiedMs, nullptr);
     InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void DonateWindow::OnTimer(WPARAM timer)
+{
+    if (timer == kCopiedTimerId) {
+        KillTimer(hwnd_, kCopiedTimerId);
+        copied_ = -1;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
 }
 
 void DonateWindow::PressControl(int index)
@@ -248,50 +240,6 @@ void DonateWindow::PressControl(int index)
     default:
         break;
     }
-}
-
-void DonateWindow::SetFocusIndex(int index, bool)
-{
-    focus_ = index;
-    NotifyWinEvent(EVENT_OBJECT_FOCUS, hwnd_, OBJID_CLIENT, index + 1);
-    InvalidateRect(hwnd_, nullptr, FALSE);
-}
-
-void DonateWindow::SetHover(int hover)
-{
-    if (hover != hover_) {
-        hover_ = hover;
-        InvalidateRect(hwnd_, nullptr, FALSE);
-    }
-}
-
-bool DonateWindow::OnKeyDown(WPARAM key)
-{
-    int step = 1;
-    switch (key) {
-    case VK_ESCAPE:
-        PressControl(kClose);
-        return true;
-    case VK_SPACE:
-    case VK_RETURN:
-        PressControl(focus_);
-        return true;
-    case VK_TAB:
-        step = GetKeyState(VK_SHIFT) < 0 ? -1 : 1;
-        break;
-    case VK_LEFT:
-    case VK_UP:
-        step = -1;
-        break;
-    case VK_RIGHT:
-    case VK_DOWN:
-        break;
-    default:
-        return false;
-    }
-    showFocus_ = true;
-    SetFocusIndex((focus_ + step + kControlCount) % kControlCount, true);
-    return true;
 }
 
 void DonateWindow::DrawColumn(
@@ -349,108 +297,11 @@ void DonateWindow::Draw(D2D1_SIZE_F size)
             : i == kOpenPayPal             ? kOpenGlyph
             : i == copied_                 ? kCopiedGlyph
                                            : kCopyGlyph;
-        ButtonState state;
+        ButtonState state = StateOf(i);
         state.primary = i == kClose;
-        state.hover = hover_ == i && (pressed_ < 0 || pressed_ == i);
-        state.pressed = state.hover && pressed_ == i;
         DrawButton(kControls[i].rect, glyph, i == kClose ? L"Close" : nullptr, state);
     }
-    if (showFocus_ && GetFocus() == hwnd_) {
-        DrawFocus(kControls[focus_].rect);
-    }
-}
-
-LRESULT DonateWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
-{
-    const float x = GET_X_LPARAM(lParam) / Scale();
-    const float y = GET_Y_LPARAM(lParam) / Scale();
-
-    switch (message) {
-    case WM_PAINT:
-        Paint();
-        return 0;
-    case WM_ERASEBKGND:
-        return 1;
-    case WM_DPICHANGED: {
-        const auto* rect = reinterpret_cast<const RECT*>(lParam);
-        SetWindowPos(
-            hwnd_, nullptr, rect->left, rect->top, rect->right - rect->left, rect->bottom - rect->top,
-            SWP_NOZORDER | SWP_NOACTIVATE);
-        LoadQrCodes();
-        UpdateTooltips();
-        InvalidateRect(hwnd_, nullptr, FALSE);
-        return 0;
-    }
-    case WM_SETTINGCHANGE:
-    case WM_SYSCOLORCHANGE:
-    case WM_THEMECHANGED:
-    case WM_DWMCOLORIZATIONCOLORCHANGED:
-        UpdateTheme();
-        break;
-    case WM_TIMER:
-        if (wParam == kCopiedTimerId) {
-            KillTimer(hwnd_, kCopiedTimerId);
-            copied_ = -1;
-            InvalidateRect(hwnd_, nullptr, FALSE);
-        }
-        return 0;
-    case WM_MOUSEMOVE:
-        if (!trackingMouse_) {
-            TRACKMOUSEEVENT track = {sizeof(track), TME_LEAVE, hwnd_, 0};
-            trackingMouse_ = TrackMouseEvent(&track) != FALSE;
-        }
-        SetHover(ControlAt(x, y));
-        return 0;
-    case WM_MOUSELEAVE:
-        trackingMouse_ = false;
-        SetHover(-1);
-        return 0;
-    case WM_LBUTTONDOWN: {
-        const int control = ControlAt(x, y);
-        if (control >= 0) {
-            showFocus_ = false;
-            pressed_ = control;
-            SetHover(control);
-            SetCapture(hwnd_);
-            SetFocusIndex(control, false);
-        }
-        return 0;
-    }
-    case WM_LBUTTONUP: {
-        const int pressed = pressed_;
-        if (pressed >= 0) {
-            ReleaseCapture(); // Resets pressed_.
-            if (ControlAt(x, y) == pressed) {
-                PressControl(pressed);
-            }
-        }
-        return 0;
-    }
-    case WM_CAPTURECHANGED:
-        pressed_ = -1;
-        InvalidateRect(hwnd_, nullptr, FALSE);
-        return 0;
-    case WM_KEYDOWN:
-        if (OnKeyDown(wParam)) {
-            return 0;
-        }
-        break;
-    case WM_SETFOCUS:
-        NotifyWinEvent(EVENT_OBJECT_FOCUS, hwnd_, OBJID_CLIENT, focus_ + 1);
-        InvalidateRect(hwnd_, nullptr, FALSE);
-        return 0;
-    case WM_KILLFOCUS:
-        InvalidateRect(hwnd_, nullptr, FALSE);
-        return 0;
-    case WM_GETOBJECT:
-        if (static_cast<LONG>(lParam) == OBJID_CLIENT) {
-            return GetAccessibleObject(wParam);
-        }
-        break;
-    default:
-        break;
-    }
-    return DefWindowProcW(hwnd_, message, wParam, lParam);
+    DrawFocusedControl();
 }
 
 LRESULT CALLBACK DonateWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)

@@ -56,9 +56,23 @@ HHOOK g_cbtHook = nullptr;
     return (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
 }
 
+void PostToHost(const wchar_t* messageName)
+{
+    HWND host = FindWindowW(kHostWindowClassName, nullptr);
+    const UINT message = RegisterWindowMessageW(messageName);
+    if (host != nullptr && message != 0) {
+        PostMessageW(host, message, 0, 0);
+    }
+}
+
 void ToggleAlwaysOnTop(HWND hwnd)
 {
     const bool currentlyOnTop = IsAlwaysOnTop(hwnd);
+    if (currentlyOnTop) {
+        RemovePropW(hwnd, kPinnedProp);
+    } else {
+        SetPropW(hwnd, kPinnedProp, reinterpret_cast<HANDLE>(1));
+    }
     SetWindowPos(
         hwnd,
         currentlyOnTop ? HWND_NOTOPMOST : HWND_TOPMOST,
@@ -67,12 +81,14 @@ void ToggleAlwaysOnTop(HWND hwnd)
         0,
         0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    PostToHost(kHiddenStateChangedMessageName);
 }
 
 // Shared by Segoe Fluent Icons (Windows 11) and Segoe MDL2 Assets (Windows 10).
 constexpr wchar_t kPinGlyph = 0xE718;
 constexpr wchar_t kHideGlyph = 0xED1A;
 constexpr wchar_t kHideInTrayGlyph = 0xE896;
+constexpr wchar_t kManageWindowsGlyph = 0xE7C4;
 // Close to the visual size of Windows' own Restore/Minimize/Close icons.
 constexpr int kMenuGlyphSize = 12;
 // Rows are as tall as their bitmap needs, so this is what makes ours line up
@@ -164,12 +180,24 @@ void SetMenuGlyphs(HWND hwnd, HMENU menu)
     set(kAlwaysOnTopCommandId, kPinGlyph);
     set(kHideWindowCommandId, kHideGlyph);
     set(kHideInTrayCommandId, kHideInTrayGlyph);
+    set(kManageWindowsCommandId, kManageWindowsGlyph);
 }
 
 void UpdateMenuCheckState(HWND hwnd, HMENU menu)
 {
     const UINT checkFlags = IsAlwaysOnTop(hwnd) ? MF_CHECKED : MF_UNCHECKED;
     CheckMenuItem(menu, kAlwaysOnTopCommandId, MF_BYCOMMAND | checkFlags);
+}
+
+void ShowManageWindow()
+{
+    // The user is in this process right now, so only it can let the host bring
+    // its window to the front.
+    DWORD hostProcessId = 0;
+    if (GetWindowThreadProcessId(FindWindowW(kHostWindowClassName, nullptr), &hostProcessId) != 0) {
+        AllowSetForegroundWindow(hostProcessId);
+    }
+    PostToHost(kShowManageWindowMessageName);
 }
 
 void HideWindow(HWND hwnd, bool inTray)
@@ -183,18 +211,14 @@ void HideWindow(HWND hwnd, bool inTray)
     }
 
     // Let the host know so it can add (or drop) a tray icon for the window.
-    HWND host = FindWindowW(kHostWindowClassName, nullptr);
-    const UINT message = RegisterWindowMessageW(kHiddenStateChangedMessageName);
-    if (host != nullptr && message != 0) {
-        PostMessageW(host, message, 0, 0);
-    }
+    PostToHost(kHiddenStateChangedMessageName);
 }
 
 // Window property marking that we added the separator immediately before our
 // own items ourselves, rather than reusing one the host already had there.
 constexpr const wchar_t* kOwnsLeadingSeparatorProp = L"AlwaysOnTop.OwnsLeadingSeparator";
 
-// Removes our pair and the trailing separator we always add right after it
+// Removes our items and the trailing separator we always add right after it
 // (always safe to remove - nothing else could have put a separator there).
 // The leading separator is only removed if kOwnsLeadingSeparatorProp says we
 // added it ourselves last time; if we instead reused one the host already
@@ -203,10 +227,14 @@ constexpr const wchar_t* kOwnsLeadingSeparatorProp = L"AlwaysOnTop.OwnsLeadingSe
 // items are absent.
 void StripAlwaysOnTopItems(HWND hwnd, HMENU menu)
 {
-    // Trailing separator first, by position relative to HideInTray, before
-    // anything else shifts indices around.
+    // Trailing separator first, by position relative to our last item, before
+    // anything else shifts indices around. Versions before 0.9.0 left menus
+    // behind that end with Hide in Tray.
+    const UINT lastId = GetMenuState(menu, kManageWindowsCommandId, MF_BYCOMMAND) != static_cast<UINT>(-1)
+        ? kManageWindowsCommandId
+        : kHideInTrayCommandId;
     for (int i = 0, count = GetMenuItemCount(menu); i < count; ++i) {
-        if (GetMenuItemID(menu, i) == kHideInTrayCommandId) {
+        if (GetMenuItemID(menu, i) == lastId) {
             if (i + 1 < count) {
                 const UINT nextState = GetMenuState(menu, i + 1, MF_BYPOSITION);
                 if (nextState != static_cast<UINT>(-1) && (nextState & MF_SEPARATOR) != 0) {
@@ -237,6 +265,7 @@ void StripAlwaysOnTopItems(HWND hwnd, HMENU menu)
     RemoveMenu(menu, kAlwaysOnTopCommandId, MF_BYCOMMAND);
     RemoveMenu(menu, kHideWindowCommandId, MF_BYCOMMAND);
     RemoveMenu(menu, kHideInTrayCommandId, MF_BYCOMMAND);
+    RemoveMenu(menu, kManageWindowsCommandId, MF_BYCOMMAND);
 }
 
 void EnsureAlwaysOnTopMenu(HWND hwnd)
@@ -304,7 +333,13 @@ void EnsureAlwaysOnTopMenu(HWND hwnd)
         MF_BYPOSITION | MF_STRING,
         kHideInTrayCommandId,
         L"Hide in &Tray");
-    InsertMenuW(menu, insertPos + 2, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
+    InsertMenuW(
+        menu,
+        insertPos + 2,
+        MF_BYPOSITION | MF_STRING,
+        kManageWindowsCommandId,
+        L"Mana&ge Windows...");
+    InsertMenuW(menu, insertPos + 3, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
 
     SetMenuGlyphs(hwnd, menu);
     UpdateMenuCheckState(hwnd, menu);
@@ -367,6 +402,9 @@ bool HandleSystemCommand(HWND hwnd, WPARAM wParam)
     case kHideInTrayCommandId:
         HideWindow(hwnd, true);
         return true;
+    case kManageWindowsCommandId:
+        ShowManageWindow();
+        return true;
     default:
         return false;
     }
@@ -396,6 +434,10 @@ LRESULT CALLBACK ShellHookProc(int code, WPARAM wParam, LPARAM lParam)
         if (code == HSHELL_WINDOWDESTROYED) {
             RemovePropW(reinterpret_cast<HWND>(wParam), kHiddenProp);
             RemovePropW(reinterpret_cast<HWND>(wParam), kHiddenInTrayProp);
+            RemovePropW(reinterpret_cast<HWND>(wParam), kBossHiddenProp);
+            RemovePropW(reinterpret_cast<HWND>(wParam), kPinnedProp);
+            RemovePropW(reinterpret_cast<HWND>(wParam), kAutoPinnedProp);
+            RemovePropW(reinterpret_cast<HWND>(wParam), kOpacityProp);
             RemovePropW(reinterpret_cast<HWND>(wParam), kOwnsLeadingSeparatorProp);
         }
     }
@@ -432,15 +474,24 @@ LRESULT CALLBACK CallWndProcRetHookProc(int code, WPARAM wParam, LPARAM lParam)
                 callInfo->hwnd,
                 reinterpret_cast<HMENU>(callInfo->wParam));
         } else if (
-            // Store app frames send the chosen command instead of posting it,
-            // so GetMessageHookProc never sees it.
-            callInfo != nullptr && callInfo->message == WM_SYSCOMMAND && IsOnCurrentThread(callInfo->hwnd) &&
-            IsStoreAppFrame(callInfo->hwnd)) {
-            HandleSystemCommand(callInfo->hwnd, callInfo->wParam);
+            // Some apps send the chosen command instead of posting it, so
+            // GetMessageHookProc never sees it: Store app frames, and Chromium
+            // when its menu was opened with the mouse. Posted commands never
+            // get here, so nothing is handled twice.
+            callInfo != nullptr && callInfo->message == WM_SYSCOMMAND && IsOnCurrentThread(callInfo->hwnd)) {
+            HandleSystemCommand(ResolveRootWindow(callInfo->hwnd), callInfo->wParam);
         }
     }
 
     return CallNextHookEx(g_callWndProcRetHook, code, wParam, lParam);
+}
+
+// Whether a message is about to open a system menu, or may be.
+[[nodiscard]] bool MayOpenSystemMenu(UINT message)
+{
+    constexpr UINT kTaskbarMenuMessage = 0x0313; // Undocumented, from the taskbar.
+    return message == WM_NCRBUTTONDOWN || message == WM_NCRBUTTONUP || message == WM_NCLBUTTONDOWN ||
+        message == WM_SYSKEYDOWN || message == WM_SYSCOMMAND || message == kTaskbarMenuMessage;
 }
 
 LRESULT CALLBACK GetMessageHookProc(int code, WPARAM wParam, LPARAM lParam)
@@ -449,6 +500,14 @@ LRESULT CALLBACK GetMessageHookProc(int code, WPARAM wParam, LPARAM lParam)
         auto* message = reinterpret_cast<MSG*>(lParam);
         if (message == nullptr) {
             return CallNextHookEx(g_getMessageHook, code, wParam, lParam);
+        }
+
+        // Windows share one system menu until someone asks for theirs, which
+        // gives them their own copy. That has to happen before the menu opens,
+        // or it would open without our items the first time. Adding those has
+        // to wait, though (see Aot_Start).
+        if (MayOpenSystemMenu(message->message) && IsOnCurrentThread(message->hwnd)) {
+            GetSystemMenu(ResolveRootWindow(message->hwnd), FALSE);
         }
 
         if (message->message == WM_SYSCOMMAND && IsOnCurrentThread(message->hwnd) &&
@@ -477,6 +536,7 @@ void RestoreHiddenWindow(HWND hwnd)
         ShowWindow(hwnd, SW_SHOW);
         RemovePropW(hwnd, kHiddenProp);
         RemovePropW(hwnd, kHiddenInTrayProp);
+        RemovePropW(hwnd, kBossHiddenProp);
     }
 }
 

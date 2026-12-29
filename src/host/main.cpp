@@ -4,10 +4,14 @@
 
 #include "DonateWindow.h"
 #include "Helper32.h"
+#include "Hotkeys.h"
 #include "ManageWindow.h"
 #include "ManagedWindows.h"
+#include "Settings.h"
+#include "SettingsWindow.h"
 #include "Theme.h"
 #include "Updater.h"
+#include "WindowRules.h"
 #include "resource.h"
 
 #include <commctrl.h>
@@ -31,6 +35,7 @@ constexpr UINT kCheckUpdatesMenuId = 1003;
 constexpr UINT kRestoreHiddenMenuId = 1005;
 constexpr UINT kRestartElevatedMenuId = 1006;
 constexpr UINT kDonateMenuId = 1007;
+constexpr UINT kSettingsMenuId = 1008;
 constexpr UINT kMainTrayIconId = 1;
 // Per-hidden-window tray icons get ids from here up, so they never collide
 // with the main icon.
@@ -49,6 +54,7 @@ constexpr wchar_t kManageGlyph = 0xE7C4;
 constexpr wchar_t kElevateGlyph = 0xEA18;
 constexpr wchar_t kUpdateGlyph = 0xE895;
 constexpr wchar_t kAboutGlyph = 0xE946;
+constexpr wchar_t kSettingsGlyph = 0xE713;
 constexpr wchar_t kDonateGlyph = 0xEB51;
 constexpr wchar_t kQuitGlyph = 0xE711;
 constexpr wchar_t kRestoreGlyph = 0xE923;
@@ -64,12 +70,13 @@ constexpr wchar_t kAboutMenuText[] = L"&About AlwaysOnTop...";
 constexpr wchar_t kManageMenuText[] = L"&Manage Windows...";
 constexpr wchar_t kCheckUpdatesMenuText[] = L"Check for &Updates";
 constexpr wchar_t kRestartElevatedMenuText[] = L"Restart as &Administrator";
+constexpr wchar_t kSettingsMenuText[] = L"&Settings...";
 constexpr wchar_t kDonateMenuText[] = L"&Donate...";
 constexpr wchar_t kQuitMenuText[] = L"&Quit";
 constexpr UINT_PTR kUpdateCheckTimerId = 1;
 constexpr UINT kUpdateCheckIntervalMs = 24 * 60 * 60 * 1000;
 // Catches hidden windows that were destroyed or shown again by their own app,
-// neither of which notifies us.
+// neither of which notifies us. The same goes for pinned ones.
 constexpr UINT_PTR kHiddenTraySyncTimerId = 2;
 constexpr UINT kHiddenTraySyncIntervalMs = 2000;
 
@@ -89,6 +96,8 @@ UnhookOnlyFn g_unhookOnly = nullptr;
 HBRUSH g_darkDialogBrush = nullptr;
 HFONT g_aboutTitleFont = nullptr;
 UINT g_hiddenStateChangedMessage = 0;
+UINT g_showManageWindowMessage = 0;
+bool g_handedOver = false; // To a new instance, which takes care of all windows.
 UINT g_taskbarCreatedMessage = 0;
 
 struct HiddenTrayIcon {
@@ -245,6 +254,7 @@ void UnloadHookModule()
 // from an older build that predates it).
 void UnloadHookModuleForUpdate()
 {
+    g_handedOver = true;
     StopHelper32();
 
     if (g_unhookOnly != nullptr) {
@@ -607,9 +617,10 @@ BOOL CALLBACK CollectHiddenWindowsProc(HWND hwnd, LPARAM lParam)
     return TRUE;
 }
 
-// Makes the per-window tray icons match the set of windows currently hidden in
-// the tray by us: adds icons for newly hidden windows and drops icons for ones
-// that were restored, shown again by their own app, or destroyed.
+// Brings the outlines of pinned windows up to date, and makes the per-window
+// tray icons match the set of windows currently hidden in the tray by us: adds
+// icons for newly hidden windows and drops icons for ones that were restored,
+// shown again by their own app, or destroyed.
 void SyncHiddenTrayIcons()
 {
     std::vector<HWND> hidden;
@@ -633,9 +644,11 @@ void SyncHiddenTrayIcons()
         }
     }
 
+    const bool anyPinned = SyncPinnedWindows();
+
     // Only poll while there is something to keep in sync; the hook DLL's
-    // notification restarts it when a window is next hidden in the tray.
-    if (g_hiddenTrayIcons.empty()) {
+    // notification restarts it when a window is next hidden or pinned.
+    if (g_hiddenTrayIcons.empty() && !anyPinned) {
         KillTimer(g_hostWindow, kHiddenTraySyncTimerId);
     } else {
         SetTimer(g_hostWindow, kHiddenTraySyncTimerId, kHiddenTraySyncIntervalMs, nullptr);
@@ -724,6 +737,7 @@ void ApplyStagedUpdate(
         // hooks we released above - otherwise a failed update silently
         // leaves the app running with no Always on Top/Hide Window support
         // until the user notices and restarts it themselves.
+        g_handedOver = false;
         if (LoadHookModule()) {
             g_startHooks();
             StartHelper32OrLog();
@@ -865,6 +879,7 @@ void ShowTrayMenu()
     {
         PopupMenu menu(cursor);
         menu.AddItem(kManageMenuId, kManageMenuText, kManageGlyph);
+        menu.AddItem(kSettingsMenuId, kSettingsMenuText, kSettingsGlyph);
         menu.AddSeparator();
         // Pointless once elevated, and there's no going back down from here.
         if (!g_elevated) {
@@ -939,11 +954,57 @@ void ReAddTrayIcons()
     SyncHiddenTrayIcons();
 }
 
+void ReportWindowRefused()
+{
+    ShowBalloonNotification(
+        L"Couldn't change that window",
+        g_elevated ? L"The app isn't responding, or doesn't allow it."
+                   : L"It probably runs as administrator. Choose Restart as Administrator in the tray menu to include "
+                     L"such windows.");
+}
+
+void HandleHotkey(int action)
+{
+    if (action == kHotkeyManage) {
+        ShowManageDialog();
+        return;
+    }
+    if (action == kHotkeyBoss) {
+        if (GetSettings().bossApps.empty()) {
+            ShowBalloonNotification(
+                L"The boss key has nothing to hide yet",
+                L"Choose apps for it in Manage Windows, from the menu at the end of each row.");
+        } else if (!ToggleBossKey()) {
+            MessageBeep(MB_ICONWARNING);
+        }
+        SyncHiddenTrayIcons();
+        return;
+    }
+
+    // From a dialog, this applies to the window it belongs to.
+    const HWND window = GetAncestor(GetForegroundWindow(), GA_ROOTOWNER);
+    if (window == nullptr || !IsOpenWindow(window)) {
+        MessageBeep(MB_ICONWARNING);
+        return;
+    }
+    const bool done = action == kHotkeyHide ? HideManagedWindow(window, HideKind::Tray)
+        : IsPinned(window)                  ? UnpinWindow(window)
+                                            : PinWindow(window);
+    if (!done) {
+        ReportWindowRefused();
+    }
+    SyncHiddenTrayIcons();
+}
+
 LRESULT CALLBACK HostWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
 {
     // Registered messages have runtime ids, so they can't be switch cases.
     if (message != 0 && message == g_hiddenStateChangedMessage) {
         SyncHiddenTrayIcons();
+        return 0;
+    }
+    if (message != 0 && message == g_showManageWindowMessage) {
+        ShowManageDialog();
         return 0;
     }
     if (message != 0 && message == g_taskbarCreatedMessage) {
@@ -957,6 +1018,8 @@ LRESULT CALLBACK HostWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
             HandleHiddenTrayIconEvent(static_cast<UINT>(wParam), LOWORD(lParam));
         } else if (LOWORD(lParam) == WM_RBUTTONUP) {
             ShowTrayMenu();
+        } else if (LOWORD(lParam) == WM_LBUTTONUP) {
+            ShowManageDialog();
         }
         return 0;
 
@@ -967,6 +1030,9 @@ LRESULT CALLBACK HostWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
             return 0;
         case kManageMenuId:
             ShowManageDialog();
+            return 0;
+        case kSettingsMenuId:
+            ShowSettingsWindow(g_instance, hwnd);
             return 0;
         case kDonateMenuId:
             ShowDonateWindow(g_instance, hwnd);
@@ -983,6 +1049,18 @@ LRESULT CALLBACK HostWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         default:
             break;
         }
+        break;
+
+    case WM_HOTKEY:
+        HandleHotkey(static_cast<int>(wParam));
+        return 0;
+
+    case kWindowRefusedMessage:
+        ReportWindowRefused();
+        return 0;
+
+    case WM_DWMCOLORIZATIONCOLORCHANGED:
+        RefreshOutlineColor();
         break;
 
     case kUpdateResultMessage: {
@@ -1014,6 +1092,11 @@ LRESULT CALLBACK HostWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
     case WM_DESTROY:
         KillTimer(hwnd, kUpdateCheckTimerId);
         KillTimer(hwnd, kHiddenTraySyncTimerId);
+        UnregisterHotkeys(hwnd);
+        StopAutoPin();
+        if (!g_handedOver) {
+            RemoveWindowEffects();
+        }
         RemoveAllHiddenTrayIcons();
         RemoveTrayIcon();
         if (g_appIcon != nullptr) {
@@ -1146,16 +1229,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int)
     CleanupStaleHookDlls();
 
     // The hook DLL posts from inside other processes, some possibly at a
-    // lower integrity level, so let its notification through UIPI;
+    // lower integrity level, so let its messages through UIPI;
     // TaskbarCreated likewise needs letting through when we run elevated.
     g_hiddenStateChangedMessage = RegisterWindowMessageW(kHiddenStateChangedMessageName);
+    g_showManageWindowMessage = RegisterWindowMessageW(kShowManageWindowMessageName);
     g_taskbarCreatedMessage = RegisterWindowMessageW(L"TaskbarCreated");
     ChangeWindowMessageFilterEx(g_hostWindow, g_hiddenStateChangedMessage, MSGFLT_ALLOW, nullptr);
+    ChangeWindowMessageFilterEx(g_hostWindow, g_showManageWindowMessage, MSGFLT_ALLOW, nullptr);
     ChangeWindowMessageFilterEx(g_hostWindow, g_taskbarCreatedMessage, MSGFLT_ALLOW, nullptr);
 
-    // Also picks up windows a previous instance left hidden (e.g. across a
-    // self-update).
+    // Also picks up windows a previous instance left hidden or pinned (e.g.
+    // across a self-update).
     SyncHiddenTrayIcons();
+    ApplyAutoPin();
+    RegisterHotkeys(g_hostWindow);
 
     if (RemovePreviousVersion()) {
         const bool manual = wcsstr(commandLine, kUpdatedManuallyArgument) != nullptr;

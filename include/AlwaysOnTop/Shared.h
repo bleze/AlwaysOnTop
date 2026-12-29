@@ -34,6 +34,7 @@ constexpr const wchar_t* kHelper32Prefix = L"AlwaysOnTopHelper32-";
 constexpr UINT kAlwaysOnTopCommandId = 0x1000;
 constexpr UINT kHideWindowCommandId = 0x1010;
 constexpr UINT kHideInTrayCommandId = 0x1020;
+constexpr UINT kManageWindowsCommandId = 0x1030;
 
 // Window property marking that we hid this window; only our own dialog unhides it.
 constexpr const wchar_t* kHiddenProp = L"AlwaysOnTop.Hidden";
@@ -42,12 +43,29 @@ constexpr const wchar_t* kHiddenProp = L"AlwaysOnTop.Hidden";
 // host gives it its own tray icon.
 constexpr const wchar_t* kHiddenInTrayProp = L"AlwaysOnTop.HiddenInTray";
 
+// Set as well when the boss key hid the window, so that it can bring it back.
+constexpr const wchar_t* kBossHiddenProp = L"AlwaysOnTop.BossHidden";
+
+// Set on windows that were pinned through us, rather than by their own app.
+constexpr const wchar_t* kPinnedProp = L"AlwaysOnTop.Pinned";
+
+// Set once a window has been pinned for belonging to an always pinned app.
+constexpr const wchar_t* kAutoPinnedProp = L"AlwaysOnTop.AutoPinned";
+
+// Set on windows we made see-through (see SetOpacity).
+constexpr const wchar_t* kOpacityProp = L"AlwaysOnTop.Opacity";
+
 // Host tray window class; the hook DLL looks it up to notify the host.
 constexpr const wchar_t* kHostWindowClassName = L"AlwaysOnTopHostWindow";
 
-// Registered message the hook DLL posts to the host window whenever it hides a
-// window, so the host can add a tray icon for it without polling.
+// Registered message the hook DLL posts to the host window whenever it hides,
+// pins or unpins a window, so the host can add a tray icon or an outline for it
+// without polling.
 constexpr const wchar_t* kHiddenStateChangedMessageName = L"AlwaysOnTop.HiddenStateChanged";
+
+// Registered message the hook DLL posts to the host window when Manage Windows
+// is chosen from a system menu.
+constexpr const wchar_t* kShowManageWindowMessageName = L"AlwaysOnTop.ShowManageWindow";
 
 // Export names used by the host executable.
 constexpr const char* kStartHooksExport = "Aot_Start";
