@@ -2,45 +2,74 @@
 
 # AlwaysOnTop
 
-A lightweight Windows tray utility that adds **Always on Top** and **Hide Window** to every window's system menu.
+A lightweight Windows tray utility that keeps any window on top, hides the ones you don't want to see, and brings them back when you need them.
 
-Right-click a window title bar (or its taskbar button, or press Alt+Space) and toggle **Always on Top** with a checkmark showing the current state, or choose **Hide Window** to make it fully invisible. Hidden windows have no title bar to right-click, so they can only be restored from **Manage Windows**, which opens from any other window's system menu or from the tray icon.
+## Install
+
+Download the installer or the portable zip from the [latest release](https://github.com/bleze/AlwaysOnTop/releases/latest). AlwaysOnTop runs in the notification area, and **Check for Updates** in its tray menu gets you new versions.
 
 ## Features
 
-- **Manage Windows** lists everything pinned, hidden and open, with buttons to pin, unpin and show. Left-click the tray icon to open it.
-- **Keyboard shortcuts**, which you can change or turn off in **Settings** in the tray menu:
+### In every window's menu
 
-  | Shortcut | Action |
-  |----------|--------|
-  | Ctrl+Win+T | Pin or unpin the current window |
-  | Ctrl+Win+H | Hide the current window in the tray |
-  | Ctrl+Win+W | Open Manage Windows |
-  | Ctrl+Win+Z | Boss key: hide the apps you chose, or bring them back |
+Right-click a window's title bar, or press Alt+Space:
 
-- **An outline** in your accent color around the windows you pinned (Windows 11 only).
-- In the **⋯** menu of each window in Manage Windows:
-  - **Always pin this app** pins its windows whenever they open.
-  - **Hide with the boss key** chooses the app for the boss key.
-  - **Opacity** makes a pinned window see-through until you unpin it.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/window-menu-dark.png">
+  <img src="docs/window-menu-light.png" alt="A window menu with the added items Always on Top, Hide Window, Hide in Tray and Manage Windows" width="235">
+</picture>
 
-## Screenshots
+- **Always on Top** pins the window above the others. A checkmark shows that it's pinned.
+- **Hide Window** makes it fully invisible. Get it back from Manage Windows.
+- **Hide in Tray** hides it too, but gives it its own tray icon. Click the icon to get it back.
+- **Manage Windows...** opens the window below.
 
-Drag a pinned window to choose what sits in front.
+### Manage Windows
+
+Everything pinned, hidden and open in one place. Left-click the tray icon to open it. Drag a pinned window to choose what sits in front.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/manage-dark.png">
-  <img src="docs/manage-light.png" alt="The Manage Windows window, listing pinned windows with Unpin buttons and hidden windows with Show buttons" width="538">
+  <img src="docs/manage-light.png" alt="The Manage Windows window, listing pinned windows with Unpin buttons, hidden windows with Show buttons and open windows with Pin buttons" width="540">
 </picture>
 
-The tray menu:
+The **⋯** button next to each window has more options:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/more-dark.png">
+  <img src="docs/more-light.png" alt="The more options menu: Always pin this app, Hide with the boss key, and opacity from Solid to 30%" width="278">
+</picture>
+
+- **Always pin this app** pins its windows whenever they open.
+- **Hide with the boss key** chooses the app for the boss key.
+- **Opacity** makes a pinned window see-through until you unpin it.
+
+### Keyboard shortcuts and settings
+
+| Shortcut | Action |
+|----------|--------|
+| Ctrl+Win+T | Pin or unpin the current window |
+| Ctrl+Win+H | Hide the current window in the tray |
+| Ctrl+Win+W | Open Manage Windows |
+| Ctrl+Win+Z | Boss key: hide the apps you chose, or bring them back |
+
+Change them or turn them off in **Settings** in the tray menu. That's also where you turn the outline around pinned windows on or off. It uses your accent color and needs Windows 11.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/settings-dark.png">
+  <img src="docs/settings-light.png" alt="The Settings window, with a button for each keyboard shortcut and a switch for outlining pinned windows" width="540">
+</picture>
+
+### Tray menu
+
+Right-click the tray icon:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/menu-dark.png">
-  <img src="docs/menu-light.png" alt="The tray menu: Manage Windows, Restart as Administrator, Check for Updates, About AlwaysOnTop and Quit" width="210">
+  <img src="docs/menu-light.png" alt="The tray menu: Manage Windows, Settings, Restart as Administrator, Check for Updates, Donate, About AlwaysOnTop and Quit" width="208">
 </picture>
 
-Both follow the Windows light/dark setting.
+All windows and menus follow the Windows light/dark setting.
 
 ## How it works
 
@@ -80,14 +109,6 @@ Pushing a tag matching `v*.*.*` (e.g. `v0.1.0`) triggers a GitHub Actions
 workflow that builds the Release binaries, packages them into an Inno Setup
 installer, and publishes both the installer and a portable zip to a GitHub
 Release.
-
-## Usage
-
-1. Run `AlwaysOnTop.exe`.
-2. Right-click any window title bar.
-3. Choose **Always on Top** to pin it, or **Hide Window** to hide it.
-4. Choose **Manage Windows...** in the same menu, or right-click the tray icon for it, to see pinned/hidden windows and restore them.
-5. Right-click the tray icon and choose **Quit** to stop the utility.
 
 ## Limitations
 
